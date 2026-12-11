@@ -2,48 +2,29 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { DataConnection, Peer as PeerInstance } from "peerjs";
+import { splitGroupedExpertInput, applySheetSelection, allocateAngleName, RESERVED_SHEET_NAMES, sheetsAreConfirmed } from "../lib/sheet-groups";
+import { cleanText, removeAvailabilityPlaceholder, createStableId, comparableText, personKey, excelCellText, splitExpertBlocks, screeningMarkerRegex, screeningMarkers, findRoleDateEnd, findScreeningBoundary, matchIndex, firstPositive, sectionAfter, formatEmploymentHistory, formatAvailability, formatScreening, companyKey, parseCompany, parseTitle, relatedHistory, calculateWarnings, parseExpert, parseExperts } from "../lib/expert-parser";
+import type { ExpertRecord } from "../lib/expert-parser";
+import { readSlackHeadlinePeriod, slackAvailabilityTitle, slackAvailabilityRows, hasSlackAvailability, formatSlackAvailabilityRows, formatSlackAvailabilityRowsHtml, formatSlackAvailabilityCopy, formatSlackAvailabilityCopyHtml, formatAllSlackAvailabilityCopies } from "../lib/slack-availability";
+import { ProSheetOrganizer } from "./components/pro-sheet-organizer";
+import { MONTHS, WEEKDAYS } from "../lib/expert-parser";
+import { NaviPanel } from "./components/navi-panel";
+import { EmailTemplatePanel } from "./components/email-template-panel";
+import { chooseProfileClipboardText, clipboardNodeToText } from "../lib/profile-clipboard";
 
 type Language = "ja" | "en" | "zh";
 type SheetMode = "single" | "perExpert" | "custom";
 type WorkflowMode = "create" | "update";
 type UpdateSummaryLanguage = "ja" | "en";
-type ToolView = "excel" | "slack" | "navi" | "jai";
+type ToolView =
+  | "excel-pro"
+  | "slack"
+  | "teams"
+  | "email"
+  | "navi";
 type NaviLanguage = "en" | "ja" | "zh_cn" | "zh_tw" | "mn";
-type NaviMode = "PAST" | "CURRENT" | "BOTH";
-
-type NaviHistoryItem = {
-  companies: string;
-  mode: NaviMode;
-  keywords: string[];
-  url: string;
-  time: string;
-};
-
-type ExpertRecord = {
-  id: string;
-  stableId: string;
-  number: string;
-  name: string;
-  company: string;
-  title: string;
-  relevantExperience: string;
-  employmentHistory: string;
-  introduction: string;
-  screening: string;
-  fee: string;
-  availability: string;
-  sheetName: string;
-  sheetNames?: string[];
-  warnings: string[];
-};
-
-type SlackQaItem = {
-  id: string;
-  question: string;
-  answer: string;
-};
-
 type SlackExpertRecord = ExpertRecord & {
+  headlinePeriod: string;
   location: string;
   screeningLabel: string;
   screeningText: string;
@@ -53,269 +34,6 @@ type SlackHistoryItem = {
   date: string;
   detail: string;
 };
-
-type JaiExpertRecord = {
-  id: string;
-  number: string;
-  dateFound: string;
-  applicationCodes: string[];
-  otherApplication: string;
-  company: string;
-  status: "Former" | "Current";
-  name: string;
-  position: string;
-  cost: string;
-  screening: string;
-  region: string;
-  warnings: string[];
-};
-
-const JAI_APPLICATION_AREAS = [
-  ["A", "Transmission belt - motorcycle & scooter"],
-  ["B", "Transmission belt - agriculture"],
-  ["C", "Transmission belt - automotive"],
-  ["D", "Transmission belt - ATV / powersports"],
-  ["E", "Ropes - LNG mooring"],
-  ["F", "Ropes - offshore lifting"],
-  ["G", "RTP - reinforced thermoplastic pipe"],
-  ["H", "Protective apparel - firefighting"],
-  ["I", "Protective apparel - military & police"],
-  ["J", "Protective apparel - industrial workwear"],
-  ["K", "Data centre / fibre optic cables"],
-  ["L", "PCB & semiconductor packaging"],
-  ["M", "Consumer electronics - high temperature insulation"],
-  ["N", "Thermoplastic reinforcement"],
-] as const;
-
-const JAI_ACCESS_SESSION_KEY = "taya-jai-access";
-const JAI_ACCESS_HASH = "4214e389";
-
-const JAI_ACCESS_TEXT = {
-  en: {
-    eyebrow: "RESTRICTED ACCESS",
-    title: "Jai case is password protected",
-    help: "Enter the authorised user password to open the client tracker.",
-    label: "Password",
-    placeholder: "Enter password",
-    unlock: "Unlock Jai case",
-    checking: "Checking…",
-    error: "The password is incorrect. Please try again.",
-    privacy:
-      "This restriction applies only to Jai case. Other Taya Tool features remain public.",
-  },
-  ja: {
-    eyebrow: "制限付きアクセス",
-    title: "Jai caseはパスワードで保護されています",
-    help: "クライアント用トラッカーを開くには、利用者パスワードを入力してください。",
-    label: "パスワード",
-    placeholder: "パスワードを入力",
-    unlock: "Jai caseを開く",
-    checking: "確認中…",
-    error: "パスワードが正しくありません。もう一度お試しください。",
-    privacy:
-      "アクセス制限はJai caseのみに適用されます。ほかの機能は引き続き公開されています。",
-  },
-  zh_cn: {
-    eyebrow: "受限访问",
-    title: "Jai case 已设置密码",
-    help: "请输入授权用户密码以打开客户追踪表。",
-    label: "密码",
-    placeholder: "请输入密码",
-    unlock: "打开 Jai case",
-    checking: "正在验证…",
-    error: "密码不正确，请重试。",
-    privacy: "访问限制仅适用于 Jai case，其他 Taya Tool 功能仍然公开。",
-  },
-  zh_tw: {
-    eyebrow: "受限存取",
-    title: "Jai case 已設定密碼",
-    help: "請輸入授權使用者密碼以開啟客戶追蹤表。",
-    label: "密碼",
-    placeholder: "請輸入密碼",
-    unlock: "開啟 Jai case",
-    checking: "正在驗證…",
-    error: "密碼不正確，請重試。",
-    privacy: "存取限制僅適用於 Jai case，其他 Taya Tool 功能仍然公開。",
-  },
-  mn: {
-    eyebrow: "ХЯЗГААРЛАЛТТАЙ ХАНДАЛТ",
-    title: "Jai case нууц үгээр хамгаалагдсан",
-    help: "Харилцагчийн tracker-ийг нээхийн тулд зөвшөөрөгдсөн нууц үгийг оруулна уу.",
-    label: "Нууц үг",
-    placeholder: "Нууц үг оруулах",
-    unlock: "Jai case нээх",
-    checking: "Шалгаж байна…",
-    error: "Нууц үг буруу байна. Дахин оролдоно уу.",
-    privacy:
-      "Энэ хязгаарлалт зөвхөн Jai case-д хамаарна. Taya Tool-ийн бусад хэсэг нээлттэй хэвээр байна.",
-  },
-} as const;
-
-function jaiAccessHash(value: string) {
-  let hash = 2166136261;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
-}
-
-const JAI_TEXT = {
-  en: {
-    version: "v1.5",
-    subtitle:
-      "Convert expert profiles into the client’s Expert Tracker format.",
-    privacy:
-      "Everything is processed in your browser. Nothing is uploaded or stored.",
-    pasteTitle: "1. Paste expert information",
-    pasteHelp:
-      "Paste one or many profiles beginning with “#number - Name - Current/Former title at Company”.",
-    rawLabel: "Expert information",
-    rawPlaceholder: "Paste expert information here…",
-    parse: "Parse experts",
-    clear: "Clear all",
-    reviewTitle: "2. Review and edit",
-    reviewHelp:
-      "Confirm every field and select one or more application-area codes before creating the client workbook.",
-    parsed: "experts extracted. Review the fields below.",
-    parseError:
-      "No expert profile beginning with “#number - Name - …” was found.",
-    remove: "Remove expert",
-    vendor: "Vendor company",
-    date: "Date expert was found",
-    application: "Application area (code)",
-    applicationHelp: "Multiple selections are allowed.",
-    otherApplication: "Other",
-    otherApplicationPlaceholder: "Enter another application area…",
-    company: "Company relevant for expert",
-    status: "Former / Current",
-    name: "Name of expert",
-    position: "Position of expert",
-    cost: "Cost of interview",
-    screening: "Screening answers",
-    region: "Region (markets the expert can speak about)",
-    fixed: "Fixed",
-    required: "Required",
-    exportTitle: "3. Create client Excel",
-    exportHelp:
-      "The original three-sheet client template is preserved and the Expert tracker sheet is populated automatically.",
-    copyHelp:
-      "Copy data rows without headers and paste them into cell A6 of the client workbook.",
-    fileName: "File name",
-    copyExcel: "Copy A–K for Excel",
-    copiedExcel: "A–K copied. Paste into cell A6.",
-    copyError: "The Excel rows could not be copied. Please try again.",
-    export: "Download client Excel",
-    exporting: "Creating Excel…",
-    exported: "The client Excel was created and the download has started.",
-    exportError: "The client Excel could not be created. Please try again.",
-    missing:
-      "Complete the highlighted fields and choose at least one application area for every expert.",
-    empty: "Parse expert information first.",
-    noResults: "Parsed experts will appear here.",
-  },
-  ja: {
-    version: "v1.5",
-    subtitle:
-      "エキスパート情報をクライアント指定の Expert Tracker 形式に変換します。",
-    privacy:
-      "入力内容はブラウザ内だけで処理され、サーバーへ送信・保存されません。",
-    pasteTitle: "1. エキスパート情報を貼り付け",
-    pasteHelp:
-      "「#番号 - Name - Current/Former title at Company」で始まる情報を1名または複数名貼り付けてください。",
-    rawLabel: "エキスパート情報",
-    rawPlaceholder: "ここにエキスパート情報を貼り付けてください…",
-    parse: "解析する",
-    clear: "すべてクリア",
-    reviewTitle: "2. 抽出結果を確認・修正",
-    reviewHelp:
-      "出力前に全項目を確認し、各エキスパートの Application area を1つ以上選択してください。",
-    parsed: "名を抽出しました。下記の内容をご確認ください。",
-    parseError:
-      "「#番号 - Name - …」で始まるエキスパート情報が見つかりませんでした。",
-    remove: "エキスパートを削除",
-    vendor: "Vendor company",
-    date: "Date expert was found",
-    application: "Application area (code)",
-    applicationHelp: "複数選択できます。",
-    otherApplication: "その他",
-    otherApplicationPlaceholder: "その他のApplication areaを入力…",
-    company: "Company relevant for expert",
-    status: "Former / Current",
-    name: "Name of expert",
-    position: "Position of expert",
-    cost: "Cost of interview",
-    screening: "Screening answers",
-    region: "Region（対応可能な市場・地域）",
-    fixed: "固定",
-    required: "必須",
-    exportTitle: "3. クライアントExcelを作成",
-    exportHelp:
-      "元の3つのSheetと書式を維持し、Expert tracker Sheetへ自動入力します。",
-    copyHelp:
-      "ヘッダーを含まないデータ行をコピーします。クライアントExcelのA6セルへ貼り付けてください。",
-    fileName: "ファイル名",
-    copyExcel: "Excel用 A–K をコピー",
-    copiedExcel: "A–Kをコピーしました。A6セルに貼り付けてください。",
-    copyError: "Excel用データをコピーできませんでした。もう一度お試しください。",
-    export: "クライアントExcelをダウンロード",
-    exporting: "Excelを作成中…",
-    exported: "クライアントExcelを作成し、ダウンロードを開始しました。",
-    exportError: "Excelの作成に失敗しました。もう一度お試しください。",
-    missing:
-      "強調表示された項目を入力し、各エキスパートのApplication areaを1つ以上選択してください。",
-    empty: "先にエキスパート情報を解析してください。",
-    noResults: "解析後、ここにエキスパートが表示されます。",
-  },
-  zh: {
-    version: "v1.5",
-    subtitle: "将专家信息自动转换为客户指定的 Expert Tracker 格式。",
-    privacy: "所有内容只在当前浏览器中处理，不会上传或保存到服务器。",
-    pasteTitle: "1. 粘贴专家信息",
-    pasteHelp:
-      "可一次粘贴一名或多名以“#编号 - Name - Current/Former title at Company”开头的专家信息。",
-    rawLabel: "专家信息",
-    rawPlaceholder: "在这里粘贴专家信息…",
-    parse: "识别专家",
-    clear: "全部清除",
-    reviewTitle: "2. 确认并编辑",
-    reviewHelp:
-      "生成前请确认所有字段，并为每名专家至少选择一个 Application area。",
-    parsed: "名专家已识别，请确认以下内容。",
-    parseError: "没有识别到以“#编号 - Name - …”开头的专家信息。",
-    remove: "删除专家",
-    vendor: "Vendor company",
-    date: "Date expert was found",
-    application: "Application area (code)",
-    applicationHelp: "可以多选。",
-    otherApplication: "其他",
-    otherApplicationPlaceholder: "填写其他 Application area…",
-    company: "Company relevant for expert",
-    status: "Former / Current",
-    name: "Name of expert",
-    position: "Position of expert",
-    cost: "Cost of interview",
-    screening: "Screening answers",
-    region: "Region（专家可讨论的市场或地区）",
-    fixed: "固定",
-    required: "必填",
-    exportTitle: "3. 生成客户 Excel",
-    exportHelp:
-      "保留客户原始模板的三个 Sheet 和格式，并自动填写 Expert tracker。",
-    copyHelp: "复制不含表头的数据行，然后粘贴到客户 Excel 的 A6 单元格。",
-    fileName: "文件名",
-    copyExcel: "复制 A–K 到 Excel",
-    copiedExcel: "A–K 已复制，请粘贴到 A6 单元格。",
-    copyError: "无法复制 Excel 数据，请重试。",
-    export: "下载客户 Excel",
-    exporting: "正在生成 Excel…",
-    exported: "客户 Excel 已生成并开始下载。",
-    exportError: "客户 Excel 生成失败，请重试。",
-    missing: "请填写高亮字段，并为每名专家至少选择一个 Application area。",
-    empty: "请先识别专家信息。",
-    noResults: "识别后的专家会显示在这里。",
-  },
-} as const;
 
 const DATA_FIELDS = [
   "number",
@@ -352,6 +70,7 @@ type ComparisonItem = {
 type ImportedWorkbookSummary = {
   fileName: string;
   sheetNames: string[];
+
 };
 
 type UpdateSummaryStatus =
@@ -389,17 +108,8 @@ const EXCEL_HEADERS = [
 
 const TAYA_META_SHEET = "_TAYA_META";
 const TAYA_META_MARKER = "TAYA_TOOL_EXPERT_LIST";
-const NAVI_SPLIT_REGEX = /[\r\n,，、。:：\/\\;；Ø|◊]+/g;
-const NAVI_MAX_GROUPS = 4;
-const NAVI_MAX_HISTORY = 10;
-const NAVI_HISTORY_KEY = "tayaHistory_v34";
 const GLOBAL_LANGUAGE_KEY = "tayaGlobalLanguageV1";
 const GLOBAL_LANGUAGES: NaviLanguage[] = ["en", "ja", "zh_cn", "zh_tw", "mn"];
-
-const MONTHS =
-  "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|January|February|March|April|June|July|August|September|October|November|December";
-const WEEKDAYS =
-  "Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday";
 
 const translations = {
   ja: {
@@ -774,721 +484,37 @@ const updateSummaryText = {
   },
 } as const;
 
-const naviTranslations = {
-  en: {
-    title: "LinkedIn Search Builder",
-    version: "Taya Navi v1.2",
-    subtitle: "Build a LinkedIn Sales Navigator search URL from company and keyword groups.",
-    privacy: "Everything is processed in your browser. Search history stays on this device.",
-    company: "Company names",
-    companyPlaceholder: "Enter one company per line, or separate with commas…",
-    mode: "Company filter",
-    past: "Former only (exclude current)",
-    current: "Current only",
-    both: "Current + former",
-    keyword: "Keyword group",
-    keywordPlaceholder: "Enter alternative keywords for this OR group…",
-    remove: "Remove",
-    add: "Add keyword group (AND)",
-    generate: "Generate search",
-    open: "Open LinkedIn",
-    copy: "Copy URL",
-    copied: "Copied",
-    clear: "Clear all",
-    expandedCompanies: "Expanded companies",
-    expandedKeywords: "Expanded keywords",
-    generatedUrl: "Generated URL",
-    noUrl: "Generate a search to see the URL here.",
-    history: "Recent searches",
-    noHistory: "Your recent searches will appear here.",
-    load: "Load",
-    delete: "Delete",
-    clearHistory: "Clear history",
-    confirmClear: "Clear all inputs?",
-    confirmHistory: "Clear all search history?",
-    searchRequired: "Enter at least one company name or keyword.",
-  },
-  ja: {
-    title: "LinkedIn 検索ビルダー",
-    version: "Taya Navi v1.2",
-    subtitle: "会社名とキーワードグループから、LinkedIn Sales Navigator の検索URLを作成します。",
-    privacy: "すべてブラウザ内で処理され、検索履歴はこの端末だけに保存されます。",
-    company: "会社名",
-    companyPlaceholder: "1行に1社、またはカンマ区切りで入力してください…",
-    mode: "会社フィルター",
-    past: "元職のみ（現職を除外）",
-    current: "現職のみ",
-    both: "現職＋元職",
-    keyword: "キーワードグループ",
-    keywordPlaceholder: "同じORグループにするキーワードを入力してください…",
-    remove: "削除",
-    add: "キーワードグループ追加（AND）",
-    generate: "検索URLを生成",
-    open: "LinkedInを開く",
-    copy: "URLをコピー",
-    copied: "コピーしました",
-    clear: "すべてクリア",
-    expandedCompanies: "展開された会社名",
-    expandedKeywords: "展開されたキーワード",
-    generatedUrl: "生成されたURL",
-    noUrl: "検索URLを生成すると、ここに表示されます。",
-    history: "最近の検索",
-    noHistory: "最近の検索がここに表示されます。",
-    load: "読込",
-    delete: "削除",
-    clearHistory: "履歴を削除",
-    confirmClear: "入力内容をすべてクリアしますか？",
-    confirmHistory: "検索履歴をすべて削除しますか？",
-    searchRequired: "会社名またはキーワードを1つ以上入力してください。",
-  },
-  zh_cn: {
-    title: "LinkedIn 搜索生成器",
-    version: "Taya Navi v1.2",
-    subtitle: "根据公司名称和关键词组，生成 LinkedIn Sales Navigator 搜索网址。",
-    privacy: "所有内容仅在浏览器内处理，搜索记录只保存在当前设备。",
-    company: "公司名称",
-    companyPlaceholder: "每行输入一家公司，也可以用逗号分隔……",
-    mode: "公司筛选方式",
-    past: "仅过去任职（排除现职）",
-    current: "仅现职",
-    both: "现职＋过去任职",
-    keyword: "关键词组",
-    keywordPlaceholder: "输入属于同一个 OR 组的关键词……",
-    remove: "删除",
-    add: "添加关键词组（AND）",
-    generate: "生成搜索网址",
-    open: "打开 LinkedIn",
-    copy: "复制网址",
-    copied: "已复制",
-    clear: "全部清空",
-    expandedCompanies: "展开后的公司",
-    expandedKeywords: "展开后的关键词",
-    generatedUrl: "生成的网址",
-    noUrl: "生成搜索后，网址会显示在这里。",
-    history: "最近搜索",
-    noHistory: "最近的搜索记录会显示在这里。",
-    load: "载入",
-    delete: "删除",
-    clearHistory: "清空记录",
-    confirmClear: "确定清空全部输入内容吗？",
-    confirmHistory: "确定清空全部搜索记录吗？",
-    searchRequired: "请至少输入一个公司名称或关键词。",
-  },
-  zh_tw: {
-    title: "LinkedIn 搜尋產生器",
-    version: "Taya Navi v1.2",
-    subtitle: "根據公司名稱和關鍵字群組，產生 LinkedIn Sales Navigator 搜尋網址。",
-    privacy: "所有內容僅在瀏覽器內處理，搜尋紀錄只保存在目前裝置。",
-    company: "公司名稱",
-    companyPlaceholder: "每行輸入一家公司，也可以用逗號分隔……",
-    mode: "公司篩選方式",
-    past: "僅過去任職（排除現職）",
-    current: "僅現職",
-    both: "現職＋過去任職",
-    keyword: "關鍵字群組",
-    keywordPlaceholder: "輸入屬於同一個 OR 群組的關鍵字……",
-    remove: "刪除",
-    add: "新增關鍵字群組（AND）",
-    generate: "產生搜尋網址",
-    open: "開啟 LinkedIn",
-    copy: "複製網址",
-    copied: "已複製",
-    clear: "全部清除",
-    expandedCompanies: "展開後的公司",
-    expandedKeywords: "展開後的關鍵字",
-    generatedUrl: "產生的網址",
-    noUrl: "產生搜尋後，網址會顯示在這裡。",
-    history: "最近搜尋",
-    noHistory: "最近的搜尋紀錄會顯示在這裡。",
-    load: "載入",
-    delete: "刪除",
-    clearHistory: "清除紀錄",
-    confirmClear: "確定清除全部輸入內容嗎？",
-    confirmHistory: "確定清除全部搜尋紀錄嗎？",
-    searchRequired: "請至少輸入一個公司名稱或關鍵字。",
-  },
-  mn: {
-    title: "LinkedIn хайлтын үүсгэгч",
-    version: "Taya Navi v1.2",
-    subtitle: "Компанийн нэр болон түлхүүр үгийн бүлгээс LinkedIn Sales Navigator хайлтын холбоос үүсгэнэ.",
-    privacy: "Бүх боловсруулалт хөтөч дээр хийгдэж, хайлтын түүх зөвхөн энэ төхөөрөмжид хадгалагдана.",
-    company: "Компанийн нэр",
-    companyPlaceholder: "Нэг мөрөнд нэг компани эсвэл таслалаар тусгаарлана уу…",
-    mode: "Компанийн шүүлтүүр",
-    past: "Зөвхөн өмнөх (одоогийн ажлыг хасна)",
-    current: "Зөвхөн одоогийн",
-    both: "Одоогийн + өмнөх",
-    keyword: "Түлхүүр үгийн бүлэг",
-    keywordPlaceholder: "Нэг OR бүлгийн түлхүүр үгсийг оруулна уу…",
-    remove: "Устгах",
-    add: "Түлхүүр үгийн бүлэг нэмэх (AND)",
-    generate: "Хайлт үүсгэх",
-    open: "LinkedIn нээх",
-    copy: "Холбоос хуулах",
-    copied: "Хуулсан",
-    clear: "Бүгдийг цэвэрлэх",
-    expandedCompanies: "Задалсан компаниуд",
-    expandedKeywords: "Задалсан түлхүүр үгс",
-    generatedUrl: "Үүсгэсэн холбоос",
-    noUrl: "Хайлт үүсгэсний дараа холбоос энд харагдана.",
-    history: "Сүүлийн хайлтууд",
-    noHistory: "Сүүлийн хайлтууд энд харагдана.",
-    load: "Ачаалах",
-    delete: "Устгах",
-    clearHistory: "Түүх цэвэрлэх",
-    confirmClear: "Бүх оруулгыг цэвэрлэх үү?",
-    confirmHistory: "Бүх хайлтын түүхийг цэвэрлэх үү?",
-    searchRequired: "Дор хаяж нэг компанийн нэр эсвэл түлхүүр үг оруулна уу.",
-  },
-} as const;
-
-function cleanText(value: string) {
-  return value
-    .replace(/\r\n?/g, "\n")
-    .replace(/\u00a0/g, " ")
-    .replace(/[ \t]+/g, " ")
-    .replace(/ *\n */g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
-function removeAvailabilityPlaceholder(value: string) {
-  return cleanText(
-    value.replace(
-      /(?:This\s+(?:specialist|expert)\s+has\s+not(?:\s+yet)?\s+provided\s+(?:any\s+)?availability\.?|Request\s+Availability)/gi,
-      "",
-    ),
-  );
-}
-
-function createStableId() {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-  return `taya-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function comparableText(value: string) {
-  return cleanText(value).toLocaleLowerCase();
-}
-
-function personKey(value: string) {
-  return value
-    .toLocaleLowerCase()
-    .normalize("NFKC")
-    .replace(/[^a-z0-9\p{L}]+/gu, "")
-    .trim();
-}
-
-function excelCellText(value: unknown): string {
-  if (value === null || value === undefined) return "";
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-    return cleanText(String(value));
-  }
-  if (typeof value === "object") {
-    const objectValue = value as {
-      richText?: Array<{ text?: string }>;
-      result?: unknown;
-      text?: unknown;
-      hyperlink?: unknown;
-    };
-    if (Array.isArray(objectValue.richText)) {
-      return cleanText(objectValue.richText.map((part) => part.text ?? "").join(""));
-    }
-    if (objectValue.result !== undefined) return excelCellText(objectValue.result);
-    if (objectValue.text !== undefined) return excelCellText(objectValue.text);
-  }
-  return cleanText(String(value));
-}
-
-function splitExpertBlocks(raw: string) {
-  const text = cleanText(raw);
-  const regex = /#\S+\s+-\s+/g;
-  const starts: number[] = [];
-  let match: RegExpExecArray | null;
-
-  while ((match = regex.exec(text)) !== null) starts.push(match.index);
-  return starts.map((start, index) =>
-    text.slice(start, starts[index + 1] ?? text.length).trim(),
-  );
-}
-
-type ScreeningBoundary = {
-  markerIndex: number;
-  contentStart: number;
-};
-
-type ScreeningMarker = {
-  type: "question" | "answer";
-  markerIndex: number;
-  contentStart: number;
-};
-
-const SCREENING_MARKER_SOURCE = String.raw`(?:[\[【]\s*(?:Q(?:\d+)?\s*[.。:：)\-]?|A(?:\d+)?\s*[.。:：),，;；\-]?|回答\s*[.。:：\-]?|→)\s*[\]】]|[①-⑳❶-❿⓫-⓴]|Q(?:\d+)?\s*[.。:：)\-]|A(?:\d+)?\s*[.。:：),，;；\-]|Q\d+\b|A\d+\b|回答\s*[:：]|→)`;
-
-function screeningMarkerRegex(global = false) {
-  return new RegExp(`(^|\\s)(${SCREENING_MARKER_SOURCE})`, global ? "gimu" : "imu");
-}
-
-function screeningMarkers(source: string) {
-  const markers: ScreeningMarker[] = [];
-  const regex = screeningMarkerRegex(true);
-  let match: RegExpExecArray | null;
-
-  while ((match = regex.exec(source)) !== null) {
-    const prefixLength = match[1]?.length ?? 0;
-    const marker = match[2];
-    const normalized = marker.replace(/[\[\]【】\s.。:：),，;；\-]/g, "");
-    markers.push({
-      type: /^(?:Q|[①-⑳❶-❿⓫-⓴])/i.test(normalized) ? "question" : "answer",
-      markerIndex: match.index + prefixLength,
-      contentStart: match.index + match[0].length,
-    });
-  }
-  return markers;
-}
-
-function findRoleDateEnd(source: string) {
-  const roleDate = new RegExp(
-    `\\((?:\\d{2}\\/\\d{4}|(?:${MONTHS})\\s+\\d{4})\\s*-\\s*(?:Present|\\d{2}\\/\\d{4}|(?:${MONTHS})\\s+\\d{4})\\)`,
-    "i",
-  ).exec(source);
-  return roleDate && roleDate.index !== undefined
-    ? roleDate.index + roleDate[0].length
-    : -1;
-}
-
-function findScreeningBoundary(source: string): ScreeningBoundary | null {
-  const candidates: ScreeningBoundary[] = [];
-  const labeledPatterns = [
-    /Screening update(?:\s*\([^)]*\)|\s+\d{1,2}\/\d{1,2}\/\d{2,4})?\s*:?/i,
-    /[\[【]\s*Screen(?:ed|ing)\b[^\]】]*[\]】]\s*:?/i,
-    /\bScreen(?:ed|ing)\s+\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s*:?/i,
-  ];
-
-  labeledPatterns.forEach((pattern) => {
-    const match = pattern.exec(source);
-    if (match && match.index !== undefined) {
-      candidates.push({
-        markerIndex: match.index,
-        contentStart: match.index + match[0].length,
-      });
-    }
-  });
-
-  const firstQuestion = screeningMarkers(source).find(
-    (marker) => marker.type === "question",
-  );
-  if (firstQuestion) {
-    candidates.push({
-      markerIndex: firstQuestion.markerIndex,
-      contentStart: firstQuestion.markerIndex,
-    });
-  }
-
-  return candidates.sort((a, b) => a.markerIndex - b.markerIndex)[0] ?? null;
-}
-
-function matchIndex(source: string, regex: RegExp) {
-  const match = regex.exec(source);
-  return match ? match.index : -1;
-}
-
-function firstPositive(...values: number[]) {
-  const available = values.filter((value) => value >= 0);
-  return available.length ? Math.min(...available) : -1;
-}
-
-function sectionAfter(
-  source: string,
-  marker: RegExp,
-  endingMarkers: RegExp[],
-) {
-  const match = marker.exec(source);
-  if (!match) return "";
-  const start = match.index + match[0].length;
-  const tail = source.slice(start);
-  const ends = endingMarkers.map((regex) => matchIndex(tail, regex));
-  const end = firstPositive(...ends);
-  return cleanText(end >= 0 ? tail.slice(0, end) : tail);
-}
-
-function formatEmploymentHistory(source: string) {
-  return removeAvailabilityPlaceholder(source).replace(
-    new RegExp(`\\s+(?=(?:${MONTHS})\\s+\\d{4}\\s*-\\s*)`, "gi"),
-    "\n",
-  );
-}
-
-function formatAvailability(source: string) {
-  return removeAvailabilityPlaceholder(source)
-    .replace(/\s+(?=Time Zone\s*:)/gi, "\n")
-    .replace(new RegExp(`\\s+(?=(?:${WEEKDAYS})\\s+)`, "gi"), "\n")
-    .trim();
-}
-
-function formatScreening(source: string) {
-  return removeAvailabilityPlaceholder(source)
-    .replace(/\s+(?=(?:Q|A)(?:\d+)?\s*[).:\-])/gi, "\n")
-    .replace(/\n{2,}/g, "\n")
-    .trim();
-}
-
-function companyKey(value: string) {
-  return value
-    .toLowerCase()
-    .replace(/&/g, "and")
-    .replace(
-      /\b(corporation|corp|incorporated|inc|company|co|limited|ltd|llc|plc|gmbh|ag|sa)\b/g,
-      "",
-    )
-    .replace(/[^a-z0-9\p{L}]+/gu, "")
-    .trim();
-}
-
-function parseCompany(headline: string) {
-  const dated = new RegExp(
-    `\\bat\\s+(.+?)\\s*\\((?:\\d{2}\\/\\d{4}|(?:${MONTHS})\\s+\\d{4})\\s*-\\s*(?:Present|\\d{2}\\/\\d{4}|(?:${MONTHS})\\s+\\d{4})\\)`,
-    "gi",
-  );
-  const matches = [...headline.matchAll(dated)];
-  if (matches.length) return cleanText(matches[matches.length - 1][1]);
-
-  const fallback = headline.match(/\bat\s+(.+?)(?:\s*\(|$)/i);
-  return fallback ? cleanText(fallback[1]) : "";
-}
-
-function parseTitle(headline: string) {
-  const datedSuffix = new RegExp(
-    `\\s*\\((?:\\d{2}\\/\\d{4}|(?:${MONTHS})\\s+\\d{4})\\s*-\\s*(?:Present|\\d{2}\\/\\d{4}|(?:${MONTHS})\\s+\\d{4})\\)\\s*$`,
-    "i",
-  );
-  return cleanText(
-    headline
-      .replace(/^[\s✅✔☑\uFE0F]+/u, "")
-      .replace(datedSuffix, ""),
-  );
-}
-
-function relatedHistory(employmentHistory: string, company: string) {
-  if (!employmentHistory || !company) return "";
-  const key = companyKey(company);
-  if (!key) return "";
-  return employmentHistory
-    .split(/\n(?=(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|January|February|March|April|June|July|August|September|October|November|December)\s+\d{4}\s*-)/i)
-    .filter((entry) => companyKey(entry).includes(key))
-    .join("\n")
-    .trim();
-}
-
-function calculateWarnings(record: {
-  name: string;
-  company: string;
-  relevantExperience: string;
-  employmentHistory: string;
-  introduction: string;
-  screening: string;
-  fee: string;
-  availability: string;
-}) {
-  const warnings: string[] = [];
-  if (!record.name) warnings.push("Name");
-  if (!record.company) warnings.push("Company");
-  if (!record.introduction) warnings.push("Introduction");
-  if (!record.screening) warnings.push("Screening Q&A");
-  if (!record.employmentHistory) warnings.push("Employment History");
-  if (
-    record.company &&
-    record.employmentHistory &&
-    !record.relevantExperience
-  )
-    warnings.push("Relevant Experience");
-  if (!record.fee) warnings.push("Fee");
-  if (!record.availability) warnings.push("Availability");
-  return warnings;
-}
-
-function parseExpert(block: string, index: number): ExpertRecord | null {
-  const header = block.match(/^#(\S+)\s+-\s+(.+?)\s+-\s+/s);
-  if (!header) return null;
-
-  const number = `#${header[1]}`;
-  const name = cleanText(header[2]);
-  const body = block.slice(header[0].length).trim();
-
-  const firstLineEnd = body.indexOf("\n");
-  const roleDateEnd = findRoleDateEnd(body);
-  const fallbackIntroduction = matchIndex(
-    body,
-    /\b(?:This expert|The expert|This specialist|He has|She has)\b/i,
-  );
-  const headlineEnd =
-    firstLineEnd >= 0
-      ? firstLineEnd
-      : roleDateEnd >= 0
-        ? roleDateEnd
-        : fallbackIntroduction;
-  const headline = cleanText(
-    headlineEnd >= 0 ? body.slice(0, headlineEnd) : body,
-  );
-  const content = cleanText(
-    headlineEnd >= 0 ? body.slice(headlineEnd) : "",
-  );
-  const screeningBoundary = findScreeningBoundary(content);
-  const employmentIndex = matchIndex(content, /Employment History\s*:/i);
-  const availabilityIndex = matchIndex(content, /Availability\s*:/i);
-  const feeIndex = matchIndex(content, /Hourly Fee\s*:/i);
-  const profileEnd = firstPositive(
-    screeningBoundary?.markerIndex ?? -1,
-    employmentIndex,
-    availabilityIndex,
-    feeIndex,
-  );
-  const introduction = removeAvailabilityPlaceholder(
-    profileEnd >= 0 ? content.slice(0, profileEnd) : content,
-  );
-  const company = parseCompany(headline);
-  const title = parseTitle(headline);
-
-  let screening = "";
-  if (screeningBoundary) {
-    const screeningTail = content.slice(screeningBoundary.contentStart);
-    const screeningEnd = firstPositive(
-      matchIndex(screeningTail, /Employment History\s*:/i),
-      matchIndex(screeningTail, /Availability\s*:/i),
-      matchIndex(screeningTail, /Hourly Fee\s*:/i),
-    );
-    screening = formatScreening(
-      screeningEnd >= 0
-        ? screeningTail.slice(0, screeningEnd)
-        : screeningTail,
-    );
-  }
-  const employmentHistory = formatEmploymentHistory(
-    sectionAfter(body, /Employment History\s*:/i, [
-      /Availability\s*:/i,
-      /This\s+(?:specialist|expert)\s+has\s+not(?:\s+yet)?\s+provided\s+(?:any\s+)?availability/i,
-      /Request\s+Availability/i,
-      /Book Now/i,
-      /This specialist is based/i,
-      /Hourly Fee\s*:/i,
-    ]),
-  );
-  const availability = formatAvailability(
-    sectionAfter(body, /Availability\s*:/i, [
-      /Book Now/i,
-      /This specialist is based/i,
-      /Hourly Fee\s*:/i,
-    ]),
-  );
-  const feeMatch = block.match(/Hourly Fee\s*:\s*([A-Z]{3}\s*[\d,.]+)/i);
-  const fee = feeMatch ? `Hourly Fee: ${feeMatch[1].replace(/\s+/g, "")}` : "";
-  const relevantExperience = relatedHistory(employmentHistory, company);
-
-  const warnings = calculateWarnings({
-    name,
-    company,
-    relevantExperience,
-    employmentHistory,
-    introduction,
-    screening,
-    fee,
-    availability,
-  });
-
-  return {
-    id: `${number}-${index}-${Date.now()}`,
-    stableId: createStableId(),
-    number,
-    name,
-    company,
-    title,
-    relevantExperience,
-    employmentHistory,
-    introduction,
-    screening,
-    fee,
-    availability,
-    sheetName: "Expert List",
-    sheetNames: ["Expert List"],
-    warnings,
-  };
-}
-
-function parseExperts(raw: string) {
-  return splitExpertBlocks(raw)
-    .map((block, index) => parseExpert(block, index))
-    .filter((record): record is ExpertRecord => Boolean(record));
-}
-
 function todayForDateInput() {
   const now = new Date();
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000);
   return local.toISOString().slice(0, 10);
 }
 
-function normalizeJaiCost(value: string) {
-  const match = value.match(/([A-Z]{3})\s*([\d,.]+)/i);
-  if (!match) return cleanText(value.replace(/^Hourly Fee\s*:\s*/i, ""));
-
-  const currency = match[1].toUpperCase();
-  const amount = Number(match[2].replace(/,/g, ""));
-  if (!Number.isFinite(amount)) return `${currency} ${match[2]}`;
-  const hasDecimals = Math.abs(amount % 1) > Number.EPSILON;
-  return `${currency} ${amount.toLocaleString("en-US", {
-    minimumFractionDigits: hasDecimals ? 2 : 0,
-    maximumFractionDigits: 2,
-  })}`;
-}
-
-function calculateJaiWarnings(
-  record: Omit<JaiExpertRecord, "warnings"> | JaiExpertRecord,
-) {
-  const warnings: string[] = [];
-  if (!record.dateFound) warnings.push("Date expert was found");
-  if (!record.applicationCodes.length) warnings.push("Application area");
-  if (
-    record.applicationCodes.includes("Other") &&
-    !record.otherApplication.trim()
-  ) {
-    warnings.push("Other application area");
-  }
-  if (!record.company) warnings.push("Company");
-  if (!record.status) warnings.push("Former / Current");
-  if (!record.name) warnings.push("Name");
-  if (!record.position) warnings.push("Position");
-  if (!record.cost) warnings.push("Cost");
-  return warnings;
-}
-
-function extractJaiRegion(block: string) {
-  const match = block.match(
-    /(?:Region(?:\s*\([^\n)]*\))?|Markets?\s*(?:\/|and)?\s*regions?)\s*:\s*([^\n]+)/i,
-  );
-  return cleanText(match?.[1] ?? "");
-}
-
-function parseJaiExperts(raw: string) {
-  return splitExpertBlocks(raw).flatMap((block, index) => {
-    const base = parseExpert(block, index);
-    if (!base) return [];
-
-    const role = base.title
-      .replace(/^(?:\s*\[[^\]]+\]\s*)+/u, "")
-      .replace(/^[\s✅✔☑\uFE0F]+/u, "")
-      .trim();
-    const roleMatch = role.match(/^(Former|Current)\s+(.+?)\s+at\s+(.+)$/i);
-    const status: JaiExpertRecord["status"] =
-      roleMatch?.[1]?.toLowerCase() === "former" ||
-      (!roleMatch && /\bFormer\b/i.test(role))
-        ? "Former"
-        : "Current";
-    const position = cleanText(
-      roleMatch?.[2] ??
-        role
-          .replace(/^(?:Former|Current)\s+/i, "")
-          .replace(/\s+at\s+.+$/i, ""),
-    );
-    const company = cleanText(roleMatch?.[3] ?? base.company);
-
-    const draft: Omit<JaiExpertRecord, "warnings"> = {
-      id: `jai-${index}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      number: base.number,
-      dateFound: todayForDateInput(),
-      applicationCodes: [],
-      otherApplication: "",
-      company,
-      status,
-      name: base.name,
-      position,
-      cost: normalizeJaiCost(base.fee),
-      screening: base.screening,
-      region: extractJaiRegion(block),
-    };
-
-    return [{ ...draft, warnings: calculateJaiWarnings(draft) }];
-  });
-}
-
-function formatJaiDateForExcel(value: string) {
-  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!match) return value;
-  return `${Number(match[3])}/${Number(match[2])}/${match[1]}`;
-}
-
-function jaiApplicationAreaNames(record: JaiExpertRecord) {
-  return record.applicationCodes
-    .map((code) => {
-      if (code === "Other") return record.otherApplication.trim();
-      return JAI_APPLICATION_AREAS.find(([areaCode]) => areaCode === code)?.[1];
-    })
-    .filter((value): value is string => Boolean(value));
-}
-
-function jaiExcelRows(records: JaiExpertRecord[]) {
-  return records.map((record) => [
-    "ThirdBridge",
-    formatJaiDateForExcel(record.dateFound),
-    record.applicationCodes.join(", "),
-    jaiApplicationAreaNames(record).join(", "),
-    record.company,
-    record.status,
-    record.name,
-    record.position,
-    record.cost,
-    record.screening,
-    record.region,
-  ]);
-}
-
-function escapeJaiTsvCell(value: string) {
-  const normalized = value.replace(/\r\n?/g, "\n");
-  return /["\t\n]/.test(normalized)
-    ? `"${normalized.replace(/"/g, '""')}"`
-    : normalized;
-}
-
-function formatJaiExcelPlainText(records: JaiExpertRecord[]) {
-  return jaiExcelRows(records)
-    .map((row) => row.map(escapeJaiTsvCell).join("\t"))
-    .join("\n");
-}
-
-function formatJaiExcelHtml(records: JaiExpertRecord[]) {
-  const rows = jaiExcelRows(records)
-    .map(
-      (row) =>
-        `<tr>${row
-          .map(
-            (value, columnIndex) =>
-              `<td${columnIndex === 9 ? ' class="jai-screening"' : ""}>${escapeHtml(value).replace(/\n/g, "<br>")}</td>`,
-          )
-          .join("")}</tr>`,
-    )
-    .join("");
-  return `<html><head><style>
-    br { mso-data-placement: same-cell; }
-    td { vertical-align: top; white-space: nowrap; mso-number-format: "\\@"; }
-    td.jai-screening { white-space: normal; mso-wrap-style: wrap; }
-  </style></head><body><table><tbody>${rows}</tbody></table></body></html>`;
-}
-
 function extractScreeningLabel(block: string) {
-  const labeled = block.match(
-    /Screening update(?:\s*\([^)]*\)|\s+\d{1,2}\/\d{1,2}\/\d{2,4})?\s*:?/i,
-  );
-  if (labeled) return cleanText(labeled[0]).replace(/\s*:?$/, ":");
-
-  const screened = block.match(/[\[【]\s*Screen(?:ed|ing)\b[^\]】]*[\]】]\s*:?/i);
-  if (screened) return cleanText(screened[0]);
-
-  const screenedPlain = block.match(
-    /\bScreen(?:ed|ing)\s+\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s*:?/i,
-  );
-  if (screenedPlain) {
-    return cleanText(screenedPlain[0]).replace(/\s*:?$/, ":");
+  // Use the same boundary as the Q&A extractor so wrapped labels are kept
+  // intact and their parentheses cannot leak into the introduction or answers.
+  const boundary = findScreeningBoundary(block);
+  if (boundary && boundary.contentStart > boundary.markerIndex) {
+    const label = cleanText(block.slice(boundary.markerIndex, boundary.contentStart));
+    return /[\]】)）:]$/.test(label) ? label : `${label}:`;
   }
   return "Screening Questions:";
+}
+
+function extractSlackScreeningText(block: string) {
+  const boundary = findScreeningBoundary(block);
+  if (!boundary) return "";
+
+  const tail = block.slice(boundary.contentStart);
+  const end = firstPositive(
+    matchIndex(tail, /Employment History\s*:/i),
+    matchIndex(tail, /Availability\s*:/i),
+    matchIndex(tail, /Hourly Fee\s*:/i),
+  );
+
+  return removeAvailabilityPlaceholder(end >= 0 ? tail.slice(0, end) : tail)
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 function extractExpertLocation(block: string) {
@@ -1496,63 +522,6 @@ function extractExpertLocation(block: string) {
     /This\s+(?:specialist|expert)\s+is\s+based\s+in\s+(.+?)\.(?=\s|$)/i,
   );
   return location ? cleanText(location[1]) : "";
-}
-
-function parseSlackQaItems(source: string) {
-  const text = removeAvailabilityPlaceholder(source);
-  const markers = screeningMarkers(text);
-  const items: SlackQaItem[] = [];
-
-  if (!markers.length && text) {
-    return [
-      {
-        id: `qa-fallback-${Math.random().toString(36).slice(2, 8)}`,
-        question: "",
-        answer: text,
-      },
-    ];
-  }
-
-  markers.forEach((marker, index) => {
-    const nextMarker = markers[index + 1];
-    const content = cleanText(
-      text.slice(marker.contentStart, nextMarker?.markerIndex ?? text.length),
-    );
-    if (marker.type === "question") {
-      items.push({
-        id: `qa-${index}-${Math.random().toString(36).slice(2, 8)}`,
-        question: content,
-        answer: "",
-      });
-      return;
-    }
-
-    if (!items.length) {
-      items.push({
-        id: `qa-${index}-${Math.random().toString(36).slice(2, 8)}`,
-        question: "",
-        answer: content,
-      });
-      return;
-    }
-    const latest = items[items.length - 1];
-    latest.answer = cleanText([latest.answer, content].filter(Boolean).join(" "));
-  });
-
-  return items;
-}
-
-function formatSlackScreening(items: SlackQaItem[]) {
-  return items
-    .map((item, index) => {
-      const lines = [];
-      if (item.question) lines.push(`Q${index + 1}) ${cleanText(item.question)}`);
-      if (item.answer) lines.push(`A${index + 1}) ${cleanText(item.answer)}`);
-      return lines.join("\n");
-    })
-    .filter(Boolean)
-    .join("\n\n")
-    .trim();
 }
 
 function slackHistoryItems(source: string): SlackHistoryItem[] {
@@ -1587,6 +556,70 @@ function slackHistoryItems(source: string): SlackHistoryItem[] {
   return items;
 }
 
+function slackExpertRoleKey(record: SlackExpertRecord) {
+  return personKey(
+    record.title
+      .replace(/\[[^\]]*\]/g, " ")
+      .replace(/[✅✔☑\uFE0F]/gu, " ")
+      .replace(/^\s*(?:Former|Current)\s+/i, "")
+      .replace(/\s+at\s+.+$/i, ""),
+  );
+}
+
+function slackExpertHistoryPeriod(record: SlackExpertRecord) {
+  const relevantItems = slackHistoryItems(record.relevantExperience).filter(
+    (item) => item.date,
+  );
+  const allItems = slackHistoryItems(record.employmentHistory).filter(
+    (item) => item.date,
+  );
+  const company = companyKey(record.company);
+  const companyItems = allItems.filter(
+    (item) => company && companyKey(item.detail).includes(company),
+  );
+  const candidates = relevantItems.length
+    ? relevantItems
+    : companyItems.length
+      ? companyItems
+      : [];
+
+  if (!candidates.length) return "";
+
+  const role = slackExpertRoleKey(record);
+  if (!role) return candidates[0].date;
+
+  const exactRole = candidates.find((item) => personKey(item.detail).includes(role));
+  if (exactRole) return exactRole.date;
+
+  const roleTokens = record.title
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/[✅✔☑\uFE0F]/gu, " ")
+    .replace(/^\s*(?:Former|Current)\s+/i, "")
+    .replace(/\s+at\s+.+$/i, "")
+    .toLocaleLowerCase()
+    .split(/[^a-z0-9\p{L}]+/u)
+    .filter((token) => token.length > 2);
+
+  const ranked = candidates
+    .map((item, index) => {
+      const detail = item.detail.toLocaleLowerCase();
+      const score = roleTokens.reduce(
+        (total, token) => total + (detail.includes(token) ? 1 : 0),
+        0,
+      );
+      return { item, index, score };
+    })
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+
+  return ranked[0]?.item.date ?? "";
+}
+
+function slackExpertListTitle(record: SlackExpertRecord) {
+  if (record.headlinePeriod) return slackAvailabilityTitle(record);
+  const period = slackExpertHistoryPeriod(record);
+  return `${record.title}${period ? ` (${period})` : ""}`;
+}
+
 function slackAvailability(record: SlackExpertRecord) {
   const lines = formatAvailability(record.availability)
     .split("\n")
@@ -1599,17 +632,20 @@ function slackAvailability(record: SlackExpertRecord) {
   };
 }
 
-function parseSlackExperts(raw: string) {
+function parseSlackExperts(raw: string, preserveTitleStatus = true) {
   return splitExpertBlocks(raw)
     .map((block, index) => {
-      const record = parseExpert(block, index);
+      // A profile's status belongs to its source headline, not its presence
+      // in the list or the screening content in its body.
+      const record = parseExpert(block, index, { preserveTitleStatus });
       if (!record) return null;
       return {
         ...record,
+        headlinePeriod: readSlackHeadlinePeriod(block),
         location: extractExpertLocation(block),
         screeningLabel: extractScreeningLabel(block),
         screeningText:
-          formatSlackScreening(parseSlackQaItems(record.screening)) ||
+          extractSlackScreeningText(block) ||
           removeAvailabilityPlaceholder(record.screening),
       };
     })
@@ -1623,7 +659,7 @@ function formatSlackExpertBody(
   const parts: string[] = [];
   if (record.introduction) parts.push(record.introduction);
 
-  const screening = record.screeningText.trim();
+  const screening = cleanText(record.screeningText);
   if (screening) {
     parts.push(
       screeningStyle === "code"
@@ -1641,15 +677,9 @@ function formatSlackExpertBody(
     );
   }
 
-  const availability = slackAvailability(record);
-  if (availability.slots.length) {
-    parts.push(
-      `*${availability.heading}*\n\n${availability.slots
-        .map((slot) =>
-          screeningStyle === "canvas" ? `• ${slot}` : `• \`${slot}\``,
-        )
-        .join("\n")}`,
-    );
+  const availabilityRows = slackAvailabilityRows(record.availability);
+  if (availabilityRows.length) {
+    parts.push(formatSlackAvailabilityRows(availabilityRows));
   }
 
   if (record.location) {
@@ -1661,7 +691,7 @@ function formatSlackExpertBody(
 
 function formatSlackExpert(record: SlackExpertRecord) {
   return [
-    `*${record.number} - ${record.name} - ✅${record.title}*`,
+    `*${record.number} - ${record.name} - ${slackAvailabilityTitle(record)}*`,
     formatSlackExpertBody(record),
   ]
     .filter(Boolean)
@@ -1670,7 +700,7 @@ function formatSlackExpert(record: SlackExpertRecord) {
 
 function formatSlackExpertForCombinedCopy(record: SlackExpertRecord) {
   const body = formatSlackExpertBody(record);
-  const screening = record.screeningText.trim();
+  const screening = cleanText(record.screeningText);
   const screeningBlock = screening
     ? `\`\`\`\n${record.screeningLabel}\n\n${screening}\n\`\`\``
     : "";
@@ -1690,7 +720,7 @@ function formatSlackExpertForCombinedCopy(record: SlackExpertRecord) {
     .join(screeningBlock ? `\n\n${screeningBlock}\n\n` : "\n\n");
 
   return [
-    `*${record.number} - ${record.name} - ✅${record.title}*`,
+    `*${record.number} - ${record.name} - ${slackAvailabilityTitle(record)}*`,
     quotedBody,
   ]
     .filter(Boolean)
@@ -1723,11 +753,11 @@ function formatSlackExpertBodyHtml(
     blocks.push(`<p>${slackHtmlText(record.introduction)}</p>`);
   }
 
-  const screening = record.screeningText.trim();
+  const screening = cleanText(record.screeningText);
   if (screening) {
     if (screeningStyle === "code") {
       blocks.push(
-        `<pre>${escapeHtml(`${record.screeningLabel}\n\n${screening}`)}</pre>`,
+        `<pre><code>${escapeHtml(`${record.screeningLabel}\n\n${screening}`)}</code></pre>`,
       );
     } else {
       const screeningParagraphs = screening
@@ -1761,17 +791,9 @@ function formatSlackExpertBodyHtml(
     );
   }
 
-  const availability = slackAvailability(record);
-  if (availability.slots.length) {
-    blocks.push(
-      `<p><strong>${escapeHtml(availability.heading)}</strong></p><ul>${availability.slots
-        .map((slot) =>
-          screeningStyle === "canvas"
-            ? `<li>${escapeHtml(slot)}</li>`
-            : `<li><code>${escapeHtml(slot)}</code></li>`,
-        )
-        .join("")}</ul>`,
-    );
+  const availabilityRows = slackAvailabilityRows(record.availability);
+  if (availabilityRows.length) {
+    blocks.push(formatSlackAvailabilityRowsHtml(availabilityRows));
   }
 
   if (record.location) {
@@ -1782,16 +804,16 @@ function formatSlackExpertBodyHtml(
 }
 
 function formatSlackExpertHtml(record: SlackExpertRecord) {
-  const header = `<p><strong>${escapeHtml(`${record.number} - ${record.name} - ✅${record.title}`)}</strong></p>`;
+  const header = `<p><strong>${escapeHtml(`${record.number} - ${record.name} - ${slackAvailabilityTitle(record)}`)}</strong></p>`;
   return `<div>${header}${formatSlackExpertBodyHtml(record)}</div>`;
 }
 
 function formatSlackExpertHtmlForCombinedCopy(record: SlackExpertRecord) {
-  const header = `<p><strong>${escapeHtml(`${record.number} - ${record.name} - ✅${record.title}`)}</strong></p>`;
+  const header = `<p><strong>${escapeHtml(`${record.number} - ${record.name} - ${slackAvailabilityTitle(record)}`)}</strong></p>`;
   const body = formatSlackExpertBodyHtml(record);
-  const screening = record.screeningText.trim();
+  const screening = cleanText(record.screeningText);
   const screeningBlock = screening
-    ? `<pre>${escapeHtml(`${record.screeningLabel}\n\n${screening}`)}</pre>`
+    ? `<pre><code>${escapeHtml(`${record.screeningLabel}\n\n${screening}`)}</code></pre>`
     : "";
   const bodyParts = screeningBlock ? body.split(screeningBlock) : [body];
   const formattedBody = bodyParts
@@ -1803,14 +825,13 @@ function formatSlackExpertHtmlForCombinedCopy(record: SlackExpertRecord) {
 }
 
 function formatSlackExpertForCanvas(record: SlackExpertRecord) {
-  const parts = [`**${record.number} - ${record.name} - ✅${record.title}**`];
+  const parts = [`**${record.number} - ${record.name} - ${slackAvailabilityTitle(record)}**`];
 
   if (record.introduction) parts.push(record.introduction);
 
-  const screening = record.screeningText.trim();
+  const screening = cleanText(record.screeningText);
   if (screening) {
     const compactScreening = screening
-      .replace(/\r\n?/g, "\n")
       .replace(/[ \t]+\n/g, "\n")
       .replace(/\n{3,}/g, "\n\n")
       .replace(/\n+(?=Q(?:\d+)?[\s).:：])/gi, "\n\n");
@@ -1832,13 +853,9 @@ function formatSlackExpertForCanvas(record: SlackExpertRecord) {
     );
   }
 
-  const availability = slackAvailability(record);
-  if (availability.slots.length) {
-    parts.push(
-      `**${availability.heading}**\n${availability.slots
-        .map((slot) => `- \`${slot}\``)
-        .join("\n")}`,
-    );
+  const availabilityRows = slackAvailabilityRows(record.availability);
+  if (availabilityRows.length) {
+    parts.push(formatSlackAvailabilityRows(availabilityRows));
   }
 
   if (record.location) {
@@ -1850,7 +867,7 @@ function formatSlackExpertForCanvas(record: SlackExpertRecord) {
 }
 
 function formatSlackExpertHtmlForCanvas(record: SlackExpertRecord) {
-  const header = `<p><strong>${escapeHtml(`${record.number} - ${record.name} - ✅${record.title}`)}</strong></p>`;
+  const header = `<p><strong>${escapeHtml(`${record.number} - ${record.name} - ${slackAvailabilityTitle(record)}`)}</strong></p>`;
   const body = formatSlackExpertBodyHtml(record, "canvas");
   return `<div>${header}${body ? `<blockquote>${body}</blockquote>` : ""}</div>`;
 }
@@ -1861,7 +878,7 @@ function formatSlackExpertList(records: SlackExpertRecord[]) {
     "",
     ...records.map(
       (record) =>
-        `• *${record.number} - ${record.name}* - ✅${record.title}`,
+        `• *${record.number} - ${record.name}* - ${slackExpertListTitle(record)}`,
     ),
   ].join("\n");
 }
@@ -1871,7 +888,7 @@ function formatSlackExpertListForCanvas(records: SlackExpertRecord[]) {
     "**Expert List**",
     ...records.map(
       (record) =>
-        `- **${record.number} - ${record.name}** - ✅${record.title}`,
+        `- **${record.number} - ${record.name}** - ${slackExpertListTitle(record)}`,
     ),
   ].join("\n");
 }
@@ -1880,7 +897,7 @@ function formatSlackExpertListHtml(records: SlackExpertRecord[]) {
   return `<div><p><strong>Expert List</strong></p><ul>${records
     .map(
       (record) =>
-        `<li><strong>${escapeHtml(`${record.number} - ${record.name}`)}</strong> - ${escapeHtml(`✅${record.title}`)}</li>`,
+        `<li><strong>${escapeHtml(`${record.number} - ${record.name}`)}</strong> - ${escapeHtml(slackExpertListTitle(record))}</li>`,
     )
     .join("")}</ul></div>`;
 }
@@ -1902,20 +919,8 @@ function formatSlackCanvasHtml(records: SlackExpertRecord[]) {
 }
 
 async function writeSlackClipboard(plainText: string, html: string) {
-  try {
-    if (navigator.clipboard.write && typeof ClipboardItem !== "undefined") {
-      await navigator.clipboard.write([
-        new ClipboardItem({
-          "text/plain": new Blob([plainText], { type: "text/plain" }),
-          "text/html": new Blob([html], { type: "text/html" }),
-        }),
-      ]);
-      return;
-    }
-  } catch {
-    // Fall back to plain Slack markup when rich clipboard data is unavailable.
-  }
-  await navigator.clipboard.writeText(plainText);
+  // Preserve bold text through both the rich clipboard API and copy-event fallback.
+  await writeExcelClipboard(plainText, html);
 }
 
 async function writeExcelClipboard(plainText: string, html: string) {
@@ -1956,6 +961,360 @@ async function writeCanvasClipboard(plainText: string) {
   await navigator.clipboard.writeText(plainText);
 }
 
+const TEAMS_MESSAGE_CHAR_LIMIT = 85000;
+
+function teamsScreeningEntries(record: SlackExpertRecord) {
+  const text = record.screeningText
+    .trim()
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/\s+(?=(?:Q|A)\d*\s*[).:：])/gi, "\n");
+  const entries: Array<{
+    kind: "question" | "answer" | "text";
+    label: string;
+    content: string;
+  }> = [];
+
+  text.split("\n").forEach((rawLine) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    const question = line.match(/^(Q(?:\d+)?)\s*[).:：]\s*(.*)$/i);
+    const answer = line.match(/^(A(?:\d+)?)\s*[).:：;；]\s*(.*)$/i);
+    const translatedAnswer = line.match(/^回答\s*[:：;；]?\s*(.*)$/i);
+    const arrowAnswer = line.match(/^(?:→|➡|➜)\s*(.*)$/);
+
+    if (question) {
+      entries.push({
+        kind: "question",
+        label: question[1].toUpperCase(),
+        content: question[2].trim(),
+      });
+      return;
+    }
+    if (answer || translatedAnswer || arrowAnswer) {
+      const match = answer || translatedAnswer || arrowAnswer;
+      entries.push({
+        kind: "answer",
+        label: answer ? answer[1].toUpperCase() : "Answer",
+        content: (match?.[2] ?? match?.[1] ?? "").trim(),
+      });
+      return;
+    }
+
+    const latest = entries[entries.length - 1];
+    if (latest) {
+      latest.content = [latest.content, line].filter(Boolean).join("\n");
+    } else {
+      entries.push({ kind: "text", label: "", content: line });
+    }
+  });
+
+  return entries;
+}
+
+function formatTeamsExpert(record: SlackExpertRecord) {
+  const parts: string[] = [
+    `${record.number} - ${record.name}`,
+    `✅ ${record.title}`,
+  ];
+
+  if (record.introduction) parts.push(record.introduction);
+
+  const screening = teamsScreeningEntries(record);
+  if (screening.length) {
+    parts.push(
+      [
+        record.screeningLabel || "Screening Questions:",
+        ...screening.map((entry) => {
+          const marker =
+            entry.kind === "question"
+              ? `❓ ${entry.label}`
+              : entry.kind === "answer"
+                ? `✅ ${entry.label}`
+                : "";
+          return [marker, entry.content].filter(Boolean).join("\n");
+        }),
+      ].join("\n\n"),
+    );
+  }
+
+  const history = slackHistoryItems(record.employmentHistory);
+  if (history.length) {
+    parts.push(
+      [
+        "EMPLOYMENT HISTORY",
+        ...history.map(
+          ({ date, detail }) => `• ${[date, detail].filter(Boolean).join(" | ")}`,
+        ),
+      ].join("\n"),
+    );
+  }
+
+  const availability = slackAvailability(record);
+  if (availability.slots.length) {
+    parts.push(
+      [
+        availability.heading.toUpperCase(),
+        ...availability.slots.map((slot) => `🔴 ${slot}`),
+      ].join("\n"),
+    );
+  }
+
+  if (record.location) {
+    parts.push(`This specialist is based in ${record.location}.`);
+  }
+  if (record.fee) parts.push(record.fee);
+
+  return parts.filter(Boolean).join("\n\n");
+}
+
+function formatTeamsExpertHtml(record: SlackExpertRecord) {
+  const blocks: string[] = [
+    `<p><strong>${escapeHtml(`${record.number} - ${record.name}`)}</strong><br><strong>${escapeHtml(`✅ ${record.title}`)}</strong></p>`,
+  ];
+
+  if (record.introduction) {
+    blocks.push(`<p>${slackHtmlText(record.introduction)}</p>`);
+  }
+
+  const screening = teamsScreeningEntries(record);
+  if (screening.length) {
+    blocks.push(
+      `<div><p><strong>${escapeHtml(record.screeningLabel || "Screening Questions:")}</strong></p>${screening
+        .map(
+          (entry) => {
+            const marker =
+              entry.kind === "question"
+                ? `❓ ${entry.label}`
+                : entry.kind === "answer"
+                  ? `✅ ${entry.label}`
+                  : "";
+            return `<div style="margin:0 0 16px;white-space:normal;overflow-wrap:anywhere;word-break:break-word;">${marker ? `<p><strong>${escapeHtml(marker)}</strong></p>` : ""}<p>${slackHtmlText(entry.content)}</p></div>`;
+          },
+        )
+        .join("")}</div>`,
+    );
+  }
+
+  const history = slackHistoryItems(record.employmentHistory);
+  if (history.length) {
+    blocks.push(
+      `<div><p><strong>EMPLOYMENT HISTORY</strong></p><ul>${history
+        .map(
+          ({ date, detail }) =>
+            `<li>${escapeHtml([date, detail].filter(Boolean).join(" | "))}</li>`,
+        )
+        .join("")}</ul></div>`,
+    );
+  }
+
+  const availability = slackAvailability(record);
+  if (availability.slots.length) {
+    blocks.push(
+      `<div><p><strong>${escapeHtml(availability.heading.toUpperCase())}</strong></p><ul>${availability.slots
+        .map((slot) => `<li>${escapeHtml(`🔴 ${slot}`)}</li>`)
+        .join("")}</ul></div>`,
+    );
+  }
+
+  if (record.location) {
+    blocks.push(
+      `<p>${escapeHtml(`This specialist is based in ${record.location}.`)}</p>`,
+    );
+  }
+  if (record.fee) blocks.push(`<p><strong>${escapeHtml(record.fee)}</strong></p>`);
+
+  return `<div style="white-space:normal;overflow-wrap:anywhere;word-break:break-word;">${blocks.join("")}</div>`;
+}
+
+function formatTeamsExpertList(records: SlackExpertRecord[]) {
+  return [
+    "EXPERT LIST",
+    "",
+    ...records.map(
+      (record) => `• ${record.number} - ${record.name}\n  ✅ ${record.title}`,
+    ),
+  ].join("\n");
+}
+
+function formatTeamsExpertListHtml(records: SlackExpertRecord[]) {
+  return `<div><p><strong>EXPERT LIST</strong></p><ul>${records
+    .map(
+      (record) =>
+        `<li><strong>${escapeHtml(`${record.number} - ${record.name}`)}</strong><br>${escapeHtml(`✅ ${record.title}`)}</li>`,
+    )
+    .join("")}</ul></div>`;
+}
+
+function splitTeamsCopies(records: SlackExpertRecord[]) {
+  if (!records.length) return [];
+  const groups: SlackExpertRecord[][] = [];
+  let current: SlackExpertRecord[] = [];
+  let currentLength = formatTeamsExpertList(records).length + 500;
+
+  records.forEach((record) => {
+    const nextLength = formatTeamsExpert(record).length + 300;
+    if (
+      current.length > 0 &&
+      currentLength + nextLength > TEAMS_MESSAGE_CHAR_LIMIT
+    ) {
+      groups.push(current);
+      current = [];
+      currentLength = 500;
+    }
+    current.push(record);
+    currentLength += nextLength;
+  });
+  if (current.length) groups.push(current);
+
+  return groups.map((group, index) => {
+    const multiple = groups.length > 1;
+    const partLabel = multiple
+      ? `EXPERT PROFILES — PART ${index + 1} OF ${groups.length}`
+      : "";
+    const partLabelHtml = multiple
+      ? `<p><strong>${escapeHtml(partLabel)}</strong></p>`
+      : "";
+    const listPlain = index === 0 ? formatTeamsExpertList(records) : "";
+    const listHtml = index === 0 ? formatTeamsExpertListHtml(records) : "";
+    const detailsPlain = group.map(formatTeamsExpert).join("\n\n────────────────────\n\n");
+    const detailsHtml = group
+      .map(formatTeamsExpertHtml)
+      .join('<hr style="border:0;border-top:1px solid #d1d5db;margin:20px 0;">');
+    return {
+      plain: [listPlain, partLabel, detailsPlain].filter(Boolean).join("\n\n"),
+      html: `<div>${listHtml}${partLabelHtml}${detailsHtml}</div>`,
+    };
+  });
+}
+
+const teamsTranslations = {
+  en: {
+    title: "Teams Expert Formatter",
+    version: "v1.0",
+    subtitle: "Create one clean expert format that reads well on both mobile and desktop.",
+    privacy: "Everything is processed in your browser. Nothing is uploaded or stored.",
+    inputTitle: "1. Paste expert profiles",
+    inputHelp: "Paste one or many profiles. The same expert parser used by Slack is applied here.",
+    label: "Expert information",
+    placeholder: "Paste expert profiles here…",
+    generate: "Create Teams posts",
+    clear: "Clear all",
+    results: "2. Copy to Teams",
+    resultsHelp: "Uses normal paragraphs and bullets—no tables, code blocks, or horizontal scrolling.",
+    empty: "Your Teams-ready expert posts will appear here.",
+    copy: "Copy for Teams",
+    copied: "Copied",
+    copyList: "Copy expert list",
+    copiedList: "Expert list copied",
+    copyAll: "Copy all for Teams",
+    copiedAll: "All experts copied",
+    copyPart: "Copy Teams part",
+    found: "experts formatted",
+    parseError: "No expert profile beginning with #ID - Name - … was found.",
+    edit: "Edit",
+    doneEditing: "Done editing",
+    editHelp: "Screening Questions is open by default. Expand another section only when needed.",
+    screeningEditorLabel: "Screening Questions",
+    basicFieldsGroup: "Number, name & title",
+    introductionGroup: "Expert introduction",
+    historyGroup: "Employment, availability & fee",
+    number: "Number",
+    name: "Name",
+    company: "Company",
+    titleField: "Title",
+    introduction: "Expert introduction",
+    screeningLabel: "Screening heading",
+    history: "Employment History",
+    availability: "Availability",
+    location: "Location",
+    fee: "Fee",
+  },
+  ja: {
+    title: "Teams Expert Formatter",
+    version: "v1.0",
+    subtitle: "スマートフォンとPCの両方で読みやすい、共通のTeams形式を作成します。",
+    privacy: "入力内容はブラウザ内だけで処理され、アップロードや保存はされません。",
+    inputTitle: "1. エキスパート情報を貼り付け",
+    inputHelp: "1名または複数名を貼り付けられます。Slackと同じ認識方法を使用します。",
+    label: "エキスパート情報",
+    placeholder: "ここにエキスパート情報を貼り付けてください…",
+    generate: "Teams用に整形",
+    clear: "すべてクリア",
+    results: "2. Teamsへコピー",
+    resultsHelp: "表・コードブロック・横スクロールを使わず、通常の段落と箇条書きで整形します。",
+    empty: "整形したTeams投稿がここに表示されます。",
+    copy: "Teams用にコピー",
+    copied: "コピーしました",
+    copyList: "Expert Listをコピー",
+    copiedList: "Expert Listをコピーしました",
+    copyAll: "Teams用に全員コピー",
+    copiedAll: "全員をコピーしました",
+    copyPart: "Teams用パートをコピー",
+    found: "名を整形",
+    parseError: "#番号 - Name - … で始まるエキスパート情報が見つかりませんでした。",
+    edit: "編集",
+    doneEditing: "編集を完了",
+    editHelp: "Screening Questionsは最初から開いています。必要な項目だけ展開してください。",
+    screeningEditorLabel: "Screening Questions",
+    basicFieldsGroup: "番号・名前・タイトル",
+    introductionGroup: "エキスパート紹介",
+    historyGroup: "経歴・Availability・Fee",
+    number: "番号",
+    name: "名前",
+    company: "Company",
+    titleField: "タイトル",
+    introduction: "エキスパート紹介",
+    screeningLabel: "Screening見出し",
+    history: "Employment History",
+    availability: "Availability",
+    location: "所在地",
+    fee: "Fee",
+  },
+  zh: {
+    title: "Teams Expert Formatter",
+    version: "v1.0",
+    subtitle: "生成一套在手机和电脑上都清楚易读的 Teams 内容。",
+    privacy: "所有内容只在浏览器中处理，不会上传或保存。",
+    inputTitle: "1. 粘贴专家信息",
+    inputHelp: "可以一次粘贴一位或多位专家，并使用与 Slack 相同的识别方式。",
+    label: "专家信息",
+    placeholder: "在这里粘贴专家信息…",
+    generate: "生成 Teams 内容",
+    clear: "全部清除",
+    results: "2. 复制到 Teams",
+    resultsHelp: "只使用自然换行和项目符号，不使用表格、代码框或横向滚动。",
+    empty: "生成后的 Teams 内容会显示在这里。",
+    copy: "复制到 Teams",
+    copied: "已复制",
+    copyList: "复制专家名单",
+    copiedList: "专家名单已复制",
+    copyAll: "复制全部到 Teams",
+    copiedAll: "已复制全部专家",
+    copyPart: "复制 Teams 分段",
+    found: "位专家已生成",
+    parseError: "没有找到以 #编号 - Name - … 开头的专家信息。",
+    edit: "编辑",
+    doneEditing: "完成编辑",
+    editHelp: "Screening Questions 默认展开，其他项目只在需要时打开。",
+    screeningEditorLabel: "Screening Questions",
+    basicFieldsGroup: "编号、姓名与 Title",
+    introductionGroup: "专家介绍",
+    historyGroup: "经历、Availability 与 Fee",
+    number: "编号",
+    name: "姓名",
+    company: "Company",
+    titleField: "Title",
+    introduction: "专家介绍",
+    screeningLabel: "Screening 标题",
+    history: "Employment History",
+    availability: "Availability",
+    location: "所在地",
+    fee: "Fee",
+  },
+} as const;
+
 const slackTranslations = {
   en: {
     title: "Slack Expert Formatter",
@@ -1969,7 +1328,7 @@ const slackTranslations = {
     generate: "Create Slack posts",
     clear: "Clear all",
     results: "2. Copy to Slack",
-    resultsHelp: "Canvas copy puts only Screening Questions in a callout and highlights availability as code.",
+    resultsHelp: "Availability uses one row per date, with dates and times in inline code. Canvas copy keeps Screening Questions in a callout.",
     empty: "Your Slack-ready expert posts will appear here.",
     copy: "Copy Slack message",
     copied: "Copied",
@@ -1981,6 +1340,16 @@ const slackTranslations = {
     copiedExpertList: "Expert list copied",
     copyAllCanvas: "Copy all for Canvas",
     copyAllExpertList: "Copy all expert lists",
+    copyAvailability: "Availability",
+    copiedAvailability: "Availability copied",
+    copyAvailabilityWithIntroduction: "Availability + intro",
+    copiedAvailabilityWithIntroduction: "Availability + introduction copied",
+    copyAllAvailability: "Copy all availability",
+    copiedAllAvailability: "All availability copied",
+    copyAllAvailabilityWithIntroduction: "Copy all availability + introductions",
+    copiedAllAvailabilityWithIntroduction: "All availability + introductions copied",
+    noAvailability: "No availability",
+    noAvailabilityToCopy: "No expert has availability to copy.",
     found: "experts formatted",
     parseError: "No expert profile beginning with #ID - Name - … was found.",
     employment: "Employment History",
@@ -2018,7 +1387,7 @@ const slackTranslations = {
     generate: "Slack用に整形",
     clear: "すべてクリア",
     results: "2. Slackへコピー",
-    resultsHelp: "Canvas用コピーでは、Screening Questionsのみをcalloutにし、Availabilityをcode表示します。",
+    resultsHelp: "Availabilityは1日1行で、日付と時間帯を赤いインラインコードで表示します。CanvasではScreening Questionsをcalloutにします。",
     empty: "整形したSlack投稿がここに表示されます。",
     copy: "Slackメッセージをコピー",
     copied: "コピーしました",
@@ -2030,6 +1399,16 @@ const slackTranslations = {
     copiedExpertList: "Expert Listをコピーしました",
     copyAllCanvas: "Canvas用に全員コピー",
     copyAllExpertList: "Expert Listを全員コピー",
+    copyAvailability: "Availabilityをコピー",
+    copiedAvailability: "Availabilityをコピーしました",
+    copyAvailabilityWithIntroduction: "紹介文＋Availability",
+    copiedAvailabilityWithIntroduction: "紹介文＋Availabilityをコピーしました",
+    copyAllAvailability: "Availabilityを全員コピー",
+    copiedAllAvailability: "Availabilityを全員コピーしました",
+    copyAllAvailabilityWithIntroduction: "紹介文＋Availabilityを全員コピー",
+    copiedAllAvailabilityWithIntroduction: "紹介文＋Availabilityを全員コピーしました",
+    noAvailability: "Availabilityなし",
+    noAvailabilityToCopy: "コピーできるAvailabilityがありません。",
     found: "名を整形",
     parseError: "#番号 - Name - … で始まるエキスパート情報が見つかりませんでした。",
     employment: "Employment History",
@@ -2067,7 +1446,7 @@ const slackTranslations = {
     generate: "生成 Slack 内容",
     clear: "全部清除",
     results: "2. 复制到 Slack",
-    resultsHelp: "Canvas 复制仅将 Screening Questions 放入 callout，并用 code 格式突出 Availability。",
+    resultsHelp: "Availability 每个日期一行，日期和时间使用红色行内代码格式。Canvas 复制将 Screening Questions 放入 callout。",
     empty: "生成后的 Slack 内容会显示在这里。",
     copy: "复制 Slack 消息",
     copied: "已复制",
@@ -2079,6 +1458,16 @@ const slackTranslations = {
     copiedExpertList: "专家名单已复制",
     copyAllCanvas: "复制全部 Canvas 内容",
     copyAllExpertList: "复制全部专家名单",
+    copyAvailability: "复制 Availability",
+    copiedAvailability: "Availability 已复制",
+    copyAvailabilityWithIntroduction: "介绍＋Availability",
+    copiedAvailabilityWithIntroduction: "介绍＋Availability 已复制",
+    copyAllAvailability: "复制全部 Availability",
+    copiedAllAvailability: "全部 Availability 已复制",
+    copyAllAvailabilityWithIntroduction: "复制全部介绍＋Availability",
+    copiedAllAvailabilityWithIntroduction: "全部介绍＋Availability 已复制",
+    noAvailability: "无 Availability",
+    noAvailabilityToCopy: "没有可复制的 Availability。",
     found: "位专家已生成",
     parseError: "没有找到以 #编号 - Name - … 开头的专家信息。",
     employment: "Employment History",
@@ -2228,7 +1617,18 @@ function safeSheetName(value: string, fallback = "Expert List") {
     .replace(/[\\/:*?\[\]]+/g, "-")
     .replace(/^'+|'+$/g, "")
     .trim();
-  return (clean || fallback).slice(0, 31);
+  return (clean || fallback).slice(0, 31).trim();
+}
+
+function excelColumnLetter(columnNumber: number) {
+  let value = columnNumber;
+  let result = "";
+  while (value > 0) {
+    value -= 1;
+    result = String.fromCharCode(65 + (value % 26)) + result;
+    value = Math.floor(value / 26);
+  }
+  return result;
 }
 
 function uniqueSheetName(value: string, used: Set<string>) {
@@ -2450,53 +1850,6 @@ function updateSummaryDetails(
     .join("\n");
 }
 
-function naviUniq(values: string[]) {
-  return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
-}
-
-function encodeNaviKeyword(value: string) {
-  const once = encodeURIComponent(value)
-    .replace(/\(/g, "%28")
-    .replace(/\)/g, "%29");
-  return once.replace(/%/g, "%25");
-}
-
-function encodeNaviCompany(value: string) {
-  return encodeURIComponent(value).replace(/%/g, "%25");
-}
-
-function formatNaviKeywordGroup(value: string) {
-  const keywords = naviUniq((value || "").split(NAVI_SPLIT_REGEX));
-  return keywords
-    .map((keyword) => (/\p{Script=Han}/u.test(keyword) ? `“${keyword}”` : `"${keyword}"`))
-    .join(" OR ");
-}
-
-function buildNaviFilters(names: string[], mode: NaviMode) {
-  const values = (selectionType: "INCLUDED" | "EXCLUDED") =>
-    names
-      .map(
-        (name) =>
-          `(text%3A${encodeNaviCompany(name)}%2CselectionType%3A${selectionType})`,
-      )
-      .join("%2C");
-
-  if (mode === "PAST") {
-    return `(type%3APAST_COMPANY%2Cvalues%3AList(${values("INCLUDED")}))%2C(type%3ACURRENT_COMPANY%2Cvalues%3AList(${values("EXCLUDED")}))`;
-  }
-  if (mode === "CURRENT") {
-    return `(type%3ACURRENT_COMPANY%2Cvalues%3AList(${values("INCLUDED")}))`;
-  }
-  return `(type%3APAST_COMPANY%2Cvalues%3AList(${values("INCLUDED")}))%2C(type%3ACURRENT_COMPANY%2Cvalues%3AList(${values("INCLUDED")}))`;
-}
-
-function createNaviGroup(value = "") {
-  return {
-    id: `navi-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    value,
-  };
-}
-
 function ToolSwitcher({
   active,
   onSelect,
@@ -2507,15 +1860,15 @@ function ToolSwitcher({
   return (
     <nav className="tool-switcher" aria-label="Taya Tool applications">
       <button
-        className={active === "excel" ? "is-active" : ""}
+        className={active === "excel-pro" ? "is-active" : ""}
         type="button"
-        title="Expert Excel"
-        onClick={() => onSelect("excel")}
+        title="Excel Pro"
+        onClick={() => onSelect("excel-pro")}
       >
-        <span className="tool-switcher-icon excel">XL</span>
+        <span className="tool-switcher-icon excel-pro">XP</span>
         <span>
-          <strong>Expert Excel</strong>
-          <small>Create & update lists</small>
+          <strong>Excel Pro</strong>
+          <small>Auto sheets & expert selection</small>
         </span>
       </button>
       <button
@@ -2531,28 +1884,31 @@ function ToolSwitcher({
         </span>
       </button>
       <button
-        className={active === "jai" ? "is-active" : ""}
+        className={active === "teams" ? "is-active" : ""}
         type="button"
-        title="Jai case"
-        onClick={() => onSelect("jai")}
+        title="Teams Formatter"
+        onClick={() => onSelect("teams")}
       >
-        <span className="tool-switcher-icon jai">JC</span>
+        <span className="tool-switcher-icon teams">TM</span>
         <span>
-          <strong>Jai case</strong>
-          <small>Client Expert Tracker</small>
+          <strong>Teams Formatter</strong>
+          <small>Mobile & desktop ready</small>
         </span>
       </button>
       <button
         className={active === "navi" ? "is-active" : ""}
         type="button"
-        title="LinkedIn Search"
+        title="Taya Navi"
         onClick={() => onSelect("navi")}
       >
         <span className="tool-switcher-icon search">⌕</span>
         <span>
-          <strong>LinkedIn Search</strong>
+          <strong>Taya Navi</strong>
           <small>Taya Navi</small>
         </span>
+      </button>
+      <button className={active === "email" ? "is-active" : ""} type="button" title="Email Template" onClick={() => onSelect("email")}>
+        <span className="tool-switcher-icon email">EM</span><span><strong>Email Template</strong><small>Angle · title · introduction</small></span>
       </button>
     </nav>
   );
@@ -4789,13 +4145,13 @@ function TayaMarbles({ copy }: { copy: MarbleGameCopy }) {
   }, []);
 
   useEffect(() => {
+    const canvas = canvasRef.current as HTMLCanvasElement;
+    if (!canvas) return;
+    const context = canvas.getContext("2d") as CanvasRenderingContext2D;
+    if (!context) return;
     let frame = 0;
 
     function render(time: number) {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const context = canvas.getContext("2d");
-      if (!context) return;
       const width = Math.max(1, canvas.clientWidth);
       const height = Math.max(1, canvas.clientHeight);
       const pixelRatio = Math.min(2, window.devicePixelRatio || 1);
@@ -6082,348 +5438,6 @@ function BreakGame({ language }: { language: NaviLanguage }) {
   );
 }
 
-function TayaNaviPanel({
-  theme,
-  language,
-  onToggleTheme,
-  onLanguageChange,
-  onSelectTool,
-}: {
-  theme: "light" | "dark";
-  language: NaviLanguage;
-  onToggleTheme: () => void;
-  onLanguageChange: (language: NaviLanguage) => void;
-  onSelectTool: (tool: ToolView) => void;
-}) {
-  const [companies, setCompanies] = useState("");
-  const [mode, setMode] = useState<NaviMode>("PAST");
-  const [keywordGroups, setKeywordGroups] = useState(() => [createNaviGroup()]);
-  const [generatedURL, setGeneratedURL] = useState("");
-  const [history, setHistory] = useState<NaviHistoryItem[]>([]);
-  const [notice, setNotice] = useState("");
-  const [noticeType, setNoticeType] = useState<"success" | "error" | "">("");
-  const t = naviTranslations[language];
-
-  useEffect(() => {
-    let saved: NaviHistoryItem[] = [];
-    try {
-      const parsed = JSON.parse(
-        window.localStorage.getItem(NAVI_HISTORY_KEY) || "[]",
-      ) as NaviHistoryItem[];
-      saved = Array.isArray(parsed) ? parsed.slice(0, NAVI_MAX_HISTORY) : [];
-    } catch {
-      saved = [];
-    }
-    const timer = window.setTimeout(() => setHistory(saved), 0);
-    return () => window.clearTimeout(timer);
-  }, []);
-
-  const expandedCompanies = useMemo(
-    () => naviUniq(companies.split(NAVI_SPLIT_REGEX)),
-    [companies],
-  );
-  const expandedKeywords = useMemo(
-    () =>
-      keywordGroups
-        .map((group) => formatNaviKeywordGroup(group.value))
-        .filter(Boolean)
-        .map((group) => `(${group})`)
-        .join(" AND "),
-    [keywordGroups],
-  );
-
-  function persistHistory(nextHistory: NaviHistoryItem[]) {
-    setHistory(nextHistory);
-    window.localStorage.setItem(NAVI_HISTORY_KEY, JSON.stringify(nextHistory));
-  }
-
-  function generateSearch() {
-    if (!expandedCompanies.length && !expandedKeywords) {
-      setNotice(t.searchRequired);
-      setNoticeType("error");
-      return;
-    }
-    const queryParts = [
-      "spellCorrectionEnabled%3Atrue",
-      "recentSearchParam%3A(doLogHistory%3Atrue)",
-    ];
-    if (expandedCompanies.length) {
-      const filters = buildNaviFilters(expandedCompanies, mode);
-      queryParts.push(`filters%3AList(${filters})`);
-    }
-    if (expandedKeywords) {
-      queryParts.push(`keywords%3A${encodeNaviKeyword(expandedKeywords)}`);
-    }
-    const query = `(${queryParts.join("%2C")})`;
-    const url = `https://www.linkedin.com/sales/search/people?query=${query}&viewAllFilters=true`;
-    const item: NaviHistoryItem = {
-      companies,
-      mode,
-      keywords: keywordGroups.map((group) => group.value),
-      url,
-      time: new Date().toLocaleString(),
-    };
-    setGeneratedURL(url);
-    persistHistory([item, ...history].slice(0, NAVI_MAX_HISTORY));
-    setNotice("");
-    setNoticeType("");
-  }
-
-  async function copySearchURL() {
-    if (!generatedURL) return;
-    await navigator.clipboard.writeText(generatedURL);
-    setNotice(t.copied);
-    setNoticeType("success");
-  }
-
-  function clearInputs() {
-    if (!window.confirm(t.confirmClear)) return;
-    setCompanies("");
-    setMode("PAST");
-    setKeywordGroups([createNaviGroup()]);
-    setGeneratedURL("");
-    setNotice("");
-    setNoticeType("");
-  }
-
-  function loadHistoryItem(item: NaviHistoryItem) {
-    setCompanies(item.companies || "");
-    setMode(item.mode || "PAST");
-    setKeywordGroups(
-      item.keywords?.length
-        ? item.keywords.slice(0, NAVI_MAX_GROUPS).map((value) => createNaviGroup(value))
-        : [createNaviGroup()],
-    );
-    setGeneratedURL(item.url || "");
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
-  function clearSearchHistory() {
-    if (!window.confirm(t.confirmHistory)) return;
-    window.localStorage.removeItem(NAVI_HISTORY_KEY);
-    setHistory([]);
-  }
-
-  return (
-    <main className="app-shell navi-shell">
-      <div className="container">
-        <header className="topbar">
-          <div>
-            <div className="eyebrow">TAYA TOOL</div>
-            <h1>
-              {t.title} <span>{t.version}</span>
-            </h1>
-            <p className="subtitle">{t.subtitle}</p>
-          </div>
-          <div className="controls">
-            <label className="sr-only" htmlFor="navi-language">
-              Language
-            </label>
-            <select
-              id="navi-language"
-              value={language}
-              onChange={(event) =>
-                onLanguageChange(event.target.value as NaviLanguage)
-              }
-            >
-              <option value="en">English</option>
-              <option value="ja">日本語</option>
-              <option value="zh_cn">中文（简体）</option>
-              <option value="zh_tw">中文（繁體）</option>
-              <option value="mn">Монгол</option>
-            </select>
-            <button
-              className="theme-toggle"
-              type="button"
-              onClick={onToggleTheme}
-              aria-label="Toggle theme"
-            >
-              {theme === "light" ? "🌙" : "☀️"}
-            </button>
-          </div>
-        </header>
-
-        <ToolSwitcher active="navi" onSelect={onSelectTool} />
-
-        <div className="privacy-note">
-          <span aria-hidden="true">🔒</span>
-          {t.privacy}
-        </div>
-
-        <section className="card navi-builder-card">
-          <div className="navi-grid">
-            <label className="navi-field navi-companies">
-              <span>{t.company}</span>
-              <textarea
-                value={companies}
-                onChange={(event) => setCompanies(event.target.value)}
-                placeholder={t.companyPlaceholder}
-                spellCheck={false}
-              />
-            </label>
-
-            <label className="navi-field navi-mode">
-              <span>{t.mode}</span>
-              <select
-                value={mode}
-                onChange={(event) => setMode(event.target.value as NaviMode)}
-              >
-                <option value="PAST">{t.past}</option>
-                <option value="CURRENT">{t.current}</option>
-                <option value="BOTH">{t.both}</option>
-              </select>
-            </label>
-          </div>
-
-          <div className="keyword-groups">
-            {keywordGroups.map((group, index) => (
-              <label className="navi-field keyword-group" key={group.id}>
-                <span>{t.keyword} {index + 1}</span>
-                {keywordGroups.length > 1 && (
-                  <button
-                    className="keyword-remove"
-                    type="button"
-                    onClick={() =>
-                      setKeywordGroups((current) =>
-                        current.filter((candidate) => candidate.id !== group.id),
-                      )
-                    }
-                  >
-                    {t.remove}
-                  </button>
-                )}
-                <textarea
-                  value={group.value}
-                  onChange={(event) =>
-                    setKeywordGroups((current) =>
-                      current.map((candidate) =>
-                        candidate.id === group.id
-                          ? { ...candidate, value: event.target.value }
-                          : candidate,
-                      ),
-                    )
-                  }
-                  placeholder={t.keywordPlaceholder}
-                  spellCheck={false}
-                />
-              </label>
-            ))}
-          </div>
-
-          <div className="navi-add-row">
-            <button
-              className="button button-muted"
-              type="button"
-              disabled={keywordGroups.length >= NAVI_MAX_GROUPS}
-              onClick={() =>
-                setKeywordGroups((current) => [...current, createNaviGroup()])
-              }
-            >
-              ＋ {t.add}
-            </button>
-            <span>{keywordGroups.length} / {NAVI_MAX_GROUPS}</span>
-          </div>
-
-          <div className="button-row navi-actions">
-            <button className="button button-primary" type="button" onClick={generateSearch}>
-              {t.generate}
-            </button>
-            <button
-              className="button button-secondary"
-              type="button"
-              disabled={!generatedURL}
-              onClick={() => window.open(generatedURL, "_blank", "noopener,noreferrer")}
-            >
-              {t.open}
-            </button>
-            <button
-              className="button button-muted"
-              type="button"
-              disabled={!generatedURL}
-              onClick={copySearchURL}
-            >
-              {t.copy}
-            </button>
-            <button className="button button-danger" type="button" onClick={clearInputs}>
-              {t.clear}
-            </button>
-          </div>
-
-          {notice && (
-            <div className={`message ${noticeType}`} role="status">
-              {notice}
-            </div>
-          )}
-        </section>
-
-        <section className="card navi-output-card">
-          <div className="navi-output-grid">
-            <div>
-              <h2>{t.expandedCompanies}</h2>
-              <pre>{expandedCompanies.join("\n") || "—"}</pre>
-            </div>
-            <div>
-              <h2>{t.expandedKeywords}</h2>
-              <pre>{expandedKeywords || "—"}</pre>
-            </div>
-          </div>
-          <div className="generated-url-block">
-            <h2>{t.generatedUrl}</h2>
-            <code>{generatedURL || t.noUrl}</code>
-          </div>
-        </section>
-
-        <section className="card navi-history-card">
-          <div className="section-heading">
-            <div>
-              <h2>{t.history}</h2>
-              {!history.length && <p>{t.noHistory}</p>}
-            </div>
-            {history.length > 0 && (
-              <button className="text-danger" type="button" onClick={clearSearchHistory}>
-                {t.clearHistory}
-              </button>
-            )}
-          </div>
-          <div className="navi-history-list">
-            {history.map((item, index) => (
-              <article className="navi-history-item" key={`${item.time}-${index}`}>
-                <div>
-                  <strong>{item.time}</strong>
-                  <p>
-                    {naviUniq((item.companies || "").split(NAVI_SPLIT_REGEX)).join(" · ") ||
-                      item.keywords
-                        ?.map((value) => formatNaviKeywordGroup(value))
-                        .filter(Boolean)
-                        .join(" AND ") ||
-                      "—"}
-                  </p>
-                </div>
-                <div className="history-actions">
-                  <button className="button button-muted" type="button" onClick={() => loadHistoryItem(item)}>
-                    {t.load}
-                  </button>
-                  <button
-                    className="text-danger"
-                    type="button"
-                    onClick={() =>
-                      persistHistory(history.filter((_, itemIndex) => itemIndex !== index))
-                    }
-                  >
-                    {t.delete}
-                  </button>
-                </div>
-              </article>
-            ))}
-          </div>
-        </section>
-
-        <footer>Taya Tool · LinkedIn search & Expert Excel</footer>
-      </div>
-    </main>
-  );
-}
-
 function SlackFormatterPanel({
   theme,
   language,
@@ -6524,6 +5538,45 @@ function SlackFormatterPanel({
   async function copyForCanvas() {
     await writeCanvasClipboard(formatSlackCanvas(experts));
     setCopiedId("canvas");
+    window.setTimeout(() => setCopiedId(""), 1800);
+  }
+
+  async function copyAvailability(
+    expert: SlackExpertRecord,
+    includeIntroduction = false,
+  ) {
+    const plainText = formatSlackAvailabilityCopy(expert, includeIntroduction);
+    if (!plainText) {
+      setNotice(t.noAvailabilityToCopy);
+      setNoticeType("error");
+      return;
+    }
+    await writeSlackClipboard(
+      plainText,
+      formatSlackAvailabilityCopyHtml(expert, includeIntroduction),
+    );
+    setCopiedId(
+      `${expert.id}-${includeIntroduction ? "availability-introduction" : "availability"}`,
+    );
+    window.setTimeout(() => setCopiedId(""), 1800);
+  }
+
+  async function copyAllAvailability(includeIntroduction = false) {
+    const formatted = formatAllSlackAvailabilityCopies(
+      experts,
+      includeIntroduction,
+    );
+    if (!formatted.plainText) {
+      setNotice(t.noAvailabilityToCopy);
+      setNoticeType("error");
+      return;
+    }
+    await writeSlackClipboard(formatted.plainText, formatted.html);
+    setCopiedId(
+      includeIntroduction
+        ? "all-availability-introduction"
+        : "all-availability",
+    );
     window.setTimeout(() => setCopiedId(""), 1800);
   }
 
@@ -6649,6 +5702,26 @@ function SlackFormatterPanel({
                 >
                   {copiedId === "all" ? t.copiedAll : t.copyAll}
                 </button>
+                <div className="slack-availability-actions">
+                  <button
+                    className="button button-muted"
+                    type="button"
+                    onClick={() => copyAllAvailability(false)}
+                  >
+                    {copiedId === "all-availability"
+                      ? t.copiedAllAvailability
+                      : t.copyAllAvailability}
+                  </button>
+                  <button
+                    className="button button-muted"
+                    type="button"
+                    onClick={() => copyAllAvailability(true)}
+                  >
+                    {copiedId === "all-availability-introduction"
+                      ? t.copiedAllAvailabilityWithIntroduction
+                      : t.copyAllAvailabilityWithIntroduction}
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -6658,9 +5731,10 @@ function SlackFormatterPanel({
           ) : (
             <div className="slack-expert-list">
               {experts.map((expert) => {
-                const screening = expert.screeningText.trim();
+                const screening = cleanText(expert.screeningText);
                 const history = slackHistoryItems(expert.employmentHistory);
                 const availability = slackAvailability(expert);
+                const availabilityRows = slackAvailabilityRows(expert.availability);
                 const isEditing = editingId === expert.id;
                 return (
                   <article className="slack-expert-card" key={expert.id}>
@@ -6701,6 +5775,37 @@ function SlackFormatterPanel({
                           onClick={() => copyExpert(expert)}
                         >
                           {copiedId === `${expert.id}-slack` ? t.copied : t.copy}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="slack-availability-copy-row">
+                      <span>{availability.heading}</span>
+                      <div>
+                        <button
+                          className="button button-muted"
+                          type="button"
+                          disabled={!availability.slots.length}
+                          title={
+                            availability.slots.length ? undefined : t.noAvailability
+                          }
+                          onClick={() => copyAvailability(expert, false)}
+                        >
+                          {copiedId === `${expert.id}-availability`
+                            ? t.copiedAvailability
+                            : t.copyAvailability}
+                        </button>
+                        <button
+                          className="button button-muted"
+                          type="button"
+                          disabled={!availability.slots.length}
+                          title={
+                            availability.slots.length ? undefined : t.noAvailability
+                          }
+                          onClick={() => copyAvailability(expert, true)}
+                        >
+                          {copiedId === `${expert.id}-availability-introduction`
+                            ? t.copiedAvailabilityWithIntroduction
+                            : t.copyAvailabilityWithIntroduction}
                         </button>
                       </div>
                     </div>
@@ -6834,7 +5939,7 @@ function SlackFormatterPanel({
                     )}
                     <div className="slack-preview">
                       <p className="slack-headline">
-                        <strong>{expert.number} - {expert.name} - ✅{expert.title}</strong>
+                        <strong>{expert.number} - {expert.name} - {slackAvailabilityTitle(expert)}</strong>
                       </p>
                       {expert.introduction && <p>{expert.introduction}</p>}
                       {screening && (
@@ -6853,12 +5958,15 @@ function SlackFormatterPanel({
                           </div>
                         </div>
                       )}
-                      {availability.slots.length > 0 && (
+                      {availabilityRows.length > 0 && (
                         <div className="slack-availability">
-                          <strong>{availability.heading}</strong>
                           <ul>
-                            {availability.slots.map((slot, index) => (
-                              <li key={`${expert.id}-slot-${index}`}><code>{slot}</code></li>
+                            {availabilityRows.map(({ date, time }, index) => (
+                              <li key={`${expert.id}-slot-${index}`}>
+                                <div className="slack-availability-date-row">
+                                  <span>{date && <code>{date}</code>}{" "}</span><code className="slack-availability-time">{time}</code>
+                                </div>
+                              </li>
                             ))}
                           </ul>
                         </div>
@@ -6879,7 +5987,7 @@ function SlackFormatterPanel({
   );
 }
 
-function JaiCasePanel({
+function TeamsFormatterPanel({
   theme,
   language,
   onToggleTheme,
@@ -6898,24 +6006,17 @@ function JaiCasePanel({
       : language === "zh_cn" || language === "zh_tw"
         ? "zh"
         : "en";
-  const t = JAI_TEXT[uiLanguage];
+  const t = teamsTranslations[uiLanguage];
   const [rawProfiles, setRawProfiles] = useState("");
-  const [experts, setExperts] = useState<JaiExpertRecord[]>([]);
+  const [experts, setExperts] = useState<SlackExpertRecord[]>([]);
   const [notice, setNotice] = useState("");
   const [noticeType, setNoticeType] = useState<"success" | "error" | "">("");
-  const [exporting, setExporting] = useState(false);
-  const [copiedForExcel, setCopiedForExcel] = useState(false);
-  const [fileName, setFileName] = useState(
-    `Jai_Case_ExpertTracker_${todayForDateInput()}.xlsx`,
-  );
+  const [copiedId, setCopiedId] = useState("");
+  const [editingId, setEditingId] = useState("");
+  const copyParts = useMemo(() => splitTeamsCopies(experts), [experts]);
 
-  const totalWarnings = useMemo(
-    () => experts.reduce((total, expert) => total + expert.warnings.length, 0),
-    [experts],
-  );
-
-  function parseProfiles() {
-    const parsed = parseJaiExperts(rawProfiles);
+  function generatePosts() {
+    const parsed = parseSlackExperts(rawProfiles, false);
     if (!parsed.length) {
       setExperts([]);
       setNotice(t.parseError);
@@ -6923,300 +6024,77 @@ function JaiCasePanel({
       return;
     }
     setExperts(parsed);
-    setNotice(`${parsed.length} ${t.parsed}`);
+    setNotice(`${parsed.length} ${t.found}`);
     setNoticeType("success");
     window.setTimeout(() => {
-      document
-        .getElementById("jai-review")
-        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+      document.getElementById("teams-results")?.scrollIntoView({ behavior: "smooth" });
     }, 0);
   }
 
-  function clearAll() {
+  function clearPosts() {
     setRawProfiles("");
     setExperts([]);
     setNotice("");
     setNoticeType("");
-    setCopiedForExcel(false);
+    setCopiedId("");
+    setEditingId("");
   }
 
-  function updateExpert<K extends keyof Omit<JaiExpertRecord, "warnings">>(
+  async function copyExpert(expert: SlackExpertRecord) {
+    await writeSlackClipboard(
+      formatTeamsExpert(expert),
+      formatTeamsExpertHtml(expert),
+    );
+    setCopiedId(`${expert.id}-teams`);
+    window.setTimeout(() => setCopiedId(""), 1800);
+  }
+
+  async function copyExpertList() {
+    await writeSlackClipboard(
+      formatTeamsExpertList(experts),
+      formatTeamsExpertListHtml(experts),
+    );
+    setCopiedId("teams-list");
+    window.setTimeout(() => setCopiedId(""), 1800);
+  }
+
+  async function copyTeamsPart(index: number) {
+    const part = copyParts[index];
+    if (!part) return;
+    await writeSlackClipboard(part.plain, part.html);
+    setCopiedId(`teams-part-${index}`);
+    window.setTimeout(() => setCopiedId(""), 1800);
+  }
+
+  function updateExpert(
     expertId: string,
-    field: K,
-    value: JaiExpertRecord[K],
+    field: keyof Omit<SlackExpertRecord, "warnings">,
+    value: string,
   ) {
     setExperts((current) =>
-      current.map((expert) => {
-        if (expert.id !== expertId) return expert;
-        const next = { ...expert, [field]: value };
-        return { ...next, warnings: calculateJaiWarnings(next) };
-      }),
+      current.map((expert) =>
+        expert.id === expertId ? { ...expert, [field]: value } : expert,
+      ),
     );
-  }
-
-  function toggleApplication(expertId: string, code: string) {
-    setExperts((current) =>
-      current.map((expert) => {
-        if (expert.id !== expertId) return expert;
-        const applicationCodes = expert.applicationCodes.includes(code)
-          ? expert.applicationCodes.filter((item) => item !== code)
-          : [...expert.applicationCodes, code].sort();
-        const next = { ...expert, applicationCodes };
-        return { ...next, warnings: calculateJaiWarnings(next) };
-      }),
-    );
-  }
-
-  function removeExpert(expertId: string) {
-    setExperts((current) => current.filter((expert) => expert.id !== expertId));
-  }
-
-  async function copyForExcel() {
-    if (!experts.length) {
-      setNotice(t.empty);
-      setNoticeType("error");
-      return;
-    }
-    if (experts.some((expert) => expert.warnings.length > 0)) {
-      setNotice(t.missing);
-      setNoticeType("error");
-      document
-        .getElementById("jai-review")
-        ?.scrollIntoView({ behavior: "smooth", block: "start" });
-      return;
-    }
-
-    try {
-      await writeExcelClipboard(
-        formatJaiExcelPlainText(experts),
-        formatJaiExcelHtml(experts),
-      );
-      setCopiedForExcel(true);
-      setNotice(t.copiedExcel);
-      setNoticeType("success");
-      window.setTimeout(() => setCopiedForExcel(false), 1800);
-    } catch (error) {
-      console.error(error);
-      setNotice(t.copyError);
-      setNoticeType("error");
-    }
-  }
-
-  async function exportClientExcel() {
-    if (!experts.length) {
-      setNotice(t.empty);
-      setNoticeType("error");
-      return;
-    }
-    if (experts.some((expert) => expert.warnings.length > 0)) {
-      setNotice(t.missing);
-      setNoticeType("error");
-      document
-        .getElementById("jai-review")
-        ?.scrollIntoView({ behavior: "smooth", block: "start" });
-      return;
-    }
-
-    setExporting(true);
-    setNotice("");
-    setNoticeType("");
-    try {
-      const templateUrl = new URL(
-        "BCG-ThirdBridge-ExpertTracker.xlsx?v=1.6",
-        window.location.href,
-      );
-      const [{ Workbook }, templateResponse] = await Promise.all([
-        import("exceljs"),
-        fetch(templateUrl),
-      ]);
-      if (!templateResponse.ok) {
-        throw new Error(`Template request failed: ${templateResponse.status}`);
-      }
-
-      const workbook = new Workbook();
-      await workbook.xlsx.load(await templateResponse.arrayBuffer());
-      const sheet = workbook.getWorksheet("Expert tracker");
-      if (!sheet) throw new Error("Expert tracker sheet was not found.");
-
-      // Freeze only through the actual header row. Keeping row 5 and the first
-      // expert row (row 6) below the pane avoids Excel clients treating the
-      // first expert as part of the frozen area.
-      sheet.views = [
-        {
-          state: "frozen",
-          xSplit: 0,
-          ySplit: 4,
-          topLeftCell: "A5",
-          activeCell: "A5",
-          showGridLines: true,
-        },
-      ];
-
-      const cloneExcelModel = (value: unknown) =>
-        JSON.parse(JSON.stringify(value ?? {}));
-      const trackerHeaders = [
-        "Vendor company",
-        "Date expert was found",
-        "Application area (code)",
-        "Application area",
-        "Company relevant for expert",
-        "Former / Current",
-        "Full name of expert",
-        "Position of expert",
-        "Cost of interview",
-        "Screening answers",
-        "Region (markets the expert can speak about)",
-      ];
-      // The client template has ten source columns. Application area is added
-      // as a new column D while preserving the original formatting of the
-      // remaining columns.
-      const sourceColumnForOutput = [1, 2, 3, 4, 4, 5, 6, 7, 8, 9, 10];
-      const sourceHeaderRow = sheet.getRow(4);
-      const sourceStyleRow = sheet.getRow(7);
-      const sourceHeaderStyles = Array.from({ length: 10 }, (_, index) =>
-        cloneExcelModel(sourceHeaderRow.getCell(index + 1).style),
-      );
-      const sourceStyles = Array.from({ length: 10 }, (_, index) =>
-        cloneExcelModel(sourceStyleRow.getCell(index + 1).style),
-      );
-      const sourceValidations = Array.from({ length: 10 }, (_, index) =>
-        cloneExcelModel(sourceStyleRow.getCell(index + 1).dataValidation),
-      );
-      const sourceWidths = Array.from({ length: 10 }, (_, index) =>
-        sheet.getColumn(index + 1).width,
-      );
-
-      trackerHeaders.forEach((header, index) => {
-        const outputColumn = index + 1;
-        const sourceColumn = sourceColumnForOutput[index];
-        const cell = sourceHeaderRow.getCell(outputColumn);
-        cell.style = cloneExcelModel(sourceHeaderStyles[sourceColumn - 1]);
-        cell.value = header;
-        cell.alignment = {
-          ...cell.alignment,
-          horizontal: "center",
-          vertical: "top",
-          wrapText: true,
-        };
-      });
-
-      const outputWidths = [
-        sourceWidths[0],
-        sourceWidths[1],
-        sourceWidths[2],
-        31,
-        sourceWidths[3],
-        sourceWidths[4],
-        sourceWidths[5],
-        sourceWidths[6],
-        sourceWidths[7],
-        sourceWidths[8],
-        sourceWidths[9],
-      ];
-      outputWidths.forEach((width, index) => {
-        sheet.getColumn(index + 1).width = width ?? 18;
-      });
-
-      const lastTemplateRow = Math.max(306, experts.length + 5);
-      for (let rowNumber = 6; rowNumber <= lastTemplateRow; rowNumber += 1) {
-        const row = sheet.getRow(rowNumber);
-        for (let column = 1; column <= 11; column += 1) {
-          const cell = row.getCell(column);
-          cell.value = null;
-          const sourceColumn = sourceColumnForOutput[column - 1];
-          cell.style = cloneExcelModel(sourceStyles[sourceColumn - 1]);
-          cell.dataValidation =
-            column === 4
-              ? {}
-              : cloneExcelModel(sourceValidations[sourceColumn - 1]);
-        }
-        row.height = sourceStyleRow.height || 30;
-      }
-
-      const applicationSheet = workbook.worksheets[1];
-      if (applicationSheet) {
-        const noteCell = applicationSheet.getCell("A2");
-        if (typeof noteCell.value === "string") {
-          noteCell.value = noteCell.value.replace(
-            /column B of the tracker/gi,
-            "column C of the tracker",
-          );
-        }
-      }
-
-      experts.forEach((expert, index) => {
-        const row = sheet.getRow(index + 6);
-        const values: Array<string | Date> = [
-          "ThirdBridge",
-          new Date(`${expert.dateFound}T12:00:00`),
-          expert.applicationCodes.join(", "),
-          jaiApplicationAreaNames(expert).join(", "),
-          expert.company,
-          expert.status,
-          expert.name,
-          expert.position,
-          expert.cost,
-          expert.screening,
-          expert.region,
-        ];
-        values.forEach((value, valueIndex) => {
-          const cell = row.getCell(valueIndex + 1);
-          cell.value = value;
-          cell.alignment = {
-            ...cell.alignment,
-            vertical: "top",
-            wrapText: true,
-          };
-        });
-        row.getCell(2).numFmt = "d/m/yyyy";
-        row.height = Math.min(
-          260,
-          Math.max(34, 34 + Math.ceil(expert.screening.length / 145) * 14),
-        );
-      });
-
-      const buffer = await workbook.xlsx.writeBuffer();
-      const blob = new Blob([buffer as BlobPart], {
-        type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = safeFileName(
-        /\.xlsx$/i.test(fileName) ? fileName : `${fileName}.xlsx`,
-      );
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-      setNotice(t.exported);
-      setNoticeType("success");
-    } catch (error) {
-      console.error(error);
-      setNotice(t.exportError);
-      setNoticeType("error");
-    } finally {
-      setExporting(false);
-    }
   }
 
   return (
-    <main className="app-shell jai-shell">
+    <main className="app-shell slack-shell teams-shell">
       <div className="container">
         <header className="topbar">
           <div>
             <div className="eyebrow">TAYA TOOL</div>
             <h1>
-              Jai case <span>{t.version}</span>
+              {t.title} <span>{t.version}</span>
             </h1>
             <p className="subtitle">{t.subtitle}</p>
           </div>
           <div className="controls">
-            <label className="sr-only" htmlFor="jai-language">
+            <label className="sr-only" htmlFor="teams-language">
               Language
             </label>
             <select
-              id="jai-language"
+              id="teams-language"
               value={language}
               onChange={(event) =>
                 onLanguageChange(event.target.value as NaviLanguage)
@@ -7239,9 +6117,9 @@ function JaiCasePanel({
           </div>
         </header>
 
-        <ToolSwitcher active="jai" onSelect={onSelectTool} />
+        <ToolSwitcher active="teams" onSelect={onSelectTool} />
 
-        <div className="privacy-note jai-privacy-note">
+        <div className="privacy-note teams-privacy-note">
           <span aria-hidden="true">🔒</span>
           {t.privacy}
         </div>
@@ -7249,472 +6127,298 @@ function JaiCasePanel({
         <section className="card">
           <div className="section-heading">
             <div>
-              <h2>{t.pasteTitle}</h2>
-              <p>{t.pasteHelp}</p>
+              <h2>{t.inputTitle}</h2>
+              <p>{t.inputHelp}</p>
             </div>
           </div>
-          <label className="field-label" htmlFor="jai-raw-experts">
-            {t.rawLabel}
+          <label className="field-label" htmlFor="teams-raw-experts">
+            {t.label}
           </label>
           <textarea
-            id="jai-raw-experts"
-            className="raw-input jai-raw-input"
+            id="teams-raw-experts"
+            className="raw-input slack-raw-input"
             value={rawProfiles}
             onChange={(event) => setRawProfiles(event.target.value)}
-            placeholder={t.rawPlaceholder}
+            placeholder={t.placeholder}
             spellCheck={false}
           />
           <div className="button-row">
-            <button
-              className="button button-primary"
-              type="button"
-              onClick={parseProfiles}
-            >
-              {t.parse}
+            <button className="button button-primary" type="button" onClick={generatePosts}>
+              {t.generate}
             </button>
-            <button
-              className="button button-danger"
-              type="button"
-              onClick={clearAll}
-            >
+            <button className="button button-danger" type="button" onClick={clearPosts}>
               {t.clear}
             </button>
           </div>
+          {notice && (
+            <div className={`message ${noticeType}`} role="status">
+              {notice}
+            </div>
+          )}
         </section>
 
-        <section className="card jai-review" id="jai-review">
+        <section className="card slack-results teams-results" id="teams-results">
           <div className="section-heading">
             <div>
-              <h2>{t.reviewTitle}</h2>
-              <p>{t.reviewHelp}</p>
+              <h2>{t.results}</h2>
+              <p>{t.resultsHelp}</p>
             </div>
             {experts.length > 0 && (
-              <div className="jai-review-stats">
-                <span className="stat-pill good">{experts.length} experts</span>
-                <span className={`stat-pill ${totalWarnings ? "warn" : "good"}`}>
-                  {totalWarnings} {t.required}
-                </span>
+              <div className="slack-results-actions teams-results-actions">
+                <button
+                  className="button button-muted"
+                  type="button"
+                  onClick={copyExpertList}
+                >
+                  {copiedId === "teams-list" ? t.copiedList : t.copyList}
+                </button>
+                {copyParts.map((_, index) => (
+                  <button
+                    className="button button-primary"
+                    type="button"
+                    key={`teams-copy-part-${index}`}
+                    onClick={() => copyTeamsPart(index)}
+                  >
+                    {copiedId === `teams-part-${index}`
+                      ? t.copiedAll
+                      : copyParts.length === 1
+                        ? t.copyAll
+                        : `${t.copyPart} ${index + 1}/${copyParts.length}`}
+                  </button>
+                ))}
               </div>
             )}
           </div>
 
           {!experts.length ? (
-            <div className="jai-empty-state">{t.noResults}</div>
+            <div className="empty-state">{t.empty}</div>
           ) : (
-            <div className="jai-expert-list">
-              {experts.map((expert) => (
-                <details className="jai-expert-card" key={expert.id} open>
-                  <summary>
-                    <span className="jai-expert-number">{expert.number}</span>
-                    <span className="jai-expert-summary">
-                      <strong>{expert.name || "—"}</strong>
-                      <small>
-                        {expert.status} · {expert.position || "—"} ·{" "}
-                        {expert.company || "—"}
-                      </small>
-                    </span>
-                    {expert.warnings.length > 0 && (
-                      <span className="jai-warning-chip">
-                        {expert.warnings.length} {t.required}
-                      </span>
-                    )}
-                  </summary>
-
-                  <div className="jai-expert-body">
-                    <div className="jai-form-grid">
-                      <label>
-                        <span>
-                          {t.vendor} <em>{t.fixed}</em>
-                        </span>
-                        <input value="ThirdBridge" readOnly />
-                      </label>
-                      <label>
-                        <span>{t.date}</span>
-                        <input
-                          className={!expert.dateFound ? "jai-invalid" : ""}
-                          type="date"
-                          value={expert.dateFound}
-                          onChange={(event) =>
-                            updateExpert(
-                              expert.id,
-                              "dateFound",
-                              event.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <fieldset
-                        className={`jai-application-field ${
-                          expert.applicationCodes.length &&
-                          (!expert.applicationCodes.includes("Other") ||
-                            expert.otherApplication.trim())
-                            ? ""
-                            : "jai-invalid"
-                        }`}
-                      >
-                        <legend>
-                          {t.application} <small>{t.applicationHelp}</small>
-                        </legend>
-                        <div className="jai-application-grid">
-                          {JAI_APPLICATION_AREAS.map(([code, label]) => {
-                            const selected =
-                              expert.applicationCodes.includes(code);
-                            return (
-                              <label
-                                className={`jai-application-option ${
-                                  selected ? "is-selected" : ""
-                                }`}
-                                key={`${expert.id}-${code}`}
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={selected}
-                                  onChange={() =>
-                                    toggleApplication(expert.id, code)
-                                  }
-                                />
-                                <strong>{code}</strong>
-                                <span>{label}</span>
-                              </label>
-                            );
-                          })}
-                          <div
-                            className={`jai-application-other ${
-                              expert.applicationCodes.includes("Other")
-                                ? "is-selected"
-                                : ""
-                            }`}
-                          >
-                            <label
-                              className={`jai-application-option ${
-                                expert.applicationCodes.includes("Other")
-                                  ? "is-selected"
-                                  : ""
-                              }`}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={expert.applicationCodes.includes(
-                                  "Other",
-                                )}
-                                onChange={() =>
-                                  toggleApplication(expert.id, "Other")
-                                }
-                              />
-                              <strong>+</strong>
-                              <span>{t.otherApplication}</span>
-                            </label>
-                            {expert.applicationCodes.includes("Other") && (
-                              <input
-                                className={
-                                  !expert.otherApplication.trim()
-                                    ? "jai-invalid"
-                                    : ""
-                                }
-                                value={expert.otherApplication}
-                                onChange={(event) =>
-                                  updateExpert(
-                                    expert.id,
-                                    "otherApplication",
-                                    event.target.value,
-                                  )
-                                }
-                                placeholder={t.otherApplicationPlaceholder}
-                              />
-                            )}
-                          </div>
-                        </div>
-                      </fieldset>
-
-                      <label>
-                        <span>{t.company}</span>
-                        <input
-                          className={!expert.company ? "jai-invalid" : ""}
-                          value={expert.company}
-                          onChange={(event) =>
-                            updateExpert(
-                              expert.id,
-                              "company",
-                              event.target.value,
-                            )
-                          }
-                        />
-                      </label>
-                      <label>
-                        <span>{t.status}</span>
-                        <select
-                          value={expert.status}
-                          onChange={(event) =>
-                            updateExpert(
-                              expert.id,
-                              "status",
-                              event.target.value as JaiExpertRecord["status"],
-                            )
-                          }
+            <div className="slack-expert-list">
+              {experts.map((expert) => {
+                const screeningEntries = teamsScreeningEntries(expert);
+                const history = slackHistoryItems(expert.employmentHistory);
+                const availability = slackAvailability(expert);
+                const isEditing = editingId === expert.id;
+                return (
+                  <article className="slack-expert-card teams-expert-card" key={expert.id}>
+                    <div className="slack-expert-toolbar">
+                      <div>
+                        <strong>{expert.number} · {expert.name}</strong>
+                        <small>{expert.company}</small>
+                      </div>
+                      <div className="slack-toolbar-actions teams-toolbar-actions">
+                        <button
+                          className="button button-muted"
+                          type="button"
+                          onClick={() => setEditingId(isEditing ? "" : expert.id)}
                         >
-                          <option value="Former">Former</option>
-                          <option value="Current">Current</option>
-                        </select>
-                      </label>
-                      <label>
-                        <span>{t.name}</span>
-                        <input
-                          className={!expert.name ? "jai-invalid" : ""}
-                          value={expert.name}
-                          onChange={(event) =>
-                            updateExpert(expert.id, "name", event.target.value)
-                          }
-                        />
-                      </label>
-                      <label>
-                        <span>{t.position}</span>
-                        <input
-                          className={!expert.position ? "jai-invalid" : ""}
-                          value={expert.position}
-                          onChange={(event) =>
-                            updateExpert(
-                              expert.id,
-                              "position",
-                              event.target.value,
-                            )
-                          }
-                        />
-                      </label>
-                      <label>
-                        <span>{t.cost}</span>
-                        <input
-                          className={!expert.cost ? "jai-invalid" : ""}
-                          value={expert.cost}
-                          onChange={(event) =>
-                            updateExpert(expert.id, "cost", event.target.value)
-                          }
-                          placeholder="USD 1,180"
-                        />
-                      </label>
-                      <label className="jai-wide-field">
-                        <span>{t.screening}</span>
-                        <textarea
-                          value={expert.screening}
-                          onChange={(event) =>
-                            updateExpert(
-                              expert.id,
-                              "screening",
-                              event.target.value,
-                            )
-                          }
-                          spellCheck={false}
-                        />
-                      </label>
-                      <label className="jai-wide-field jai-region-field">
-                        <span>{t.region}</span>
-                        <input
-                          value={expert.region}
-                          onChange={(event) =>
-                            updateExpert(expert.id, "region", event.target.value)
-                          }
-                          placeholder="Japan, APAC, Global"
-                        />
-                      </label>
+                          {isEditing ? t.doneEditing : t.edit}
+                        </button>
+                        <button
+                          className="button button-primary slack-copy-button"
+                          type="button"
+                          onClick={() => copyExpert(expert)}
+                        >
+                          {copiedId === `${expert.id}-teams` ? t.copied : t.copy}
+                        </button>
+                      </div>
                     </div>
 
-                    <div className="jai-expert-footer">
-                      <span>
-                        {expert.warnings.length
-                          ? expert.warnings.join(" · ")
-                          : "Ready"}
-                      </span>
-                      <button
-                        className="text-danger"
-                        type="button"
-                        onClick={() => removeExpert(expert.id)}
-                      >
-                        {t.remove}
-                      </button>
+                    {isEditing && (
+                      <div className="slack-editor teams-editor">
+                        <p className="slack-editor-help">{t.editHelp}</p>
+                        <details className="slack-edit-section" open>
+                          <summary>{t.screeningEditorLabel}</summary>
+                          <div className="slack-edit-section-body">
+                            <label>
+                              <span>{t.screeningLabel}</span>
+                              <input
+                                value={expert.screeningLabel}
+                                onChange={(event) =>
+                                  updateExpert(expert.id, "screeningLabel", event.target.value)
+                                }
+                              />
+                            </label>
+                            <label>
+                              <span>{t.screeningEditorLabel}</span>
+                              <textarea
+                                value={expert.screeningText}
+                                onChange={(event) =>
+                                  updateExpert(expert.id, "screeningText", event.target.value)
+                                }
+                                spellCheck={false}
+                              />
+                            </label>
+                          </div>
+                        </details>
+
+                        <details className="slack-edit-section">
+                          <summary>{t.basicFieldsGroup}</summary>
+                          <div className="slack-edit-section-body slack-edit-grid">
+                            <label>
+                              <span>{t.number}</span>
+                              <input
+                                value={expert.number}
+                                onChange={(event) =>
+                                  updateExpert(expert.id, "number", event.target.value)
+                                }
+                              />
+                            </label>
+                            <label>
+                              <span>{t.name}</span>
+                              <input
+                                value={expert.name}
+                                onChange={(event) =>
+                                  updateExpert(expert.id, "name", event.target.value)
+                                }
+                              />
+                            </label>
+                            <label>
+                              <span>{t.company}</span>
+                              <input
+                                value={expert.company}
+                                onChange={(event) =>
+                                  updateExpert(expert.id, "company", event.target.value)
+                                }
+                              />
+                            </label>
+                            <label className="slack-edit-wide">
+                              <span>{t.titleField}</span>
+                              <input
+                                value={expert.title}
+                                onChange={(event) =>
+                                  updateExpert(expert.id, "title", event.target.value)
+                                }
+                              />
+                            </label>
+                          </div>
+                        </details>
+
+                        <details className="slack-edit-section">
+                          <summary>{t.introductionGroup}</summary>
+                          <div className="slack-edit-section-body">
+                            <label>
+                              <span>{t.introduction}</span>
+                              <textarea
+                                value={expert.introduction}
+                                onChange={(event) =>
+                                  updateExpert(expert.id, "introduction", event.target.value)
+                                }
+                              />
+                            </label>
+                          </div>
+                        </details>
+
+                        <details className="slack-edit-section">
+                          <summary>{t.historyGroup}</summary>
+                          <div className="slack-edit-section-body slack-edit-grid">
+                            <label className="slack-edit-wide">
+                              <span>{t.history}</span>
+                              <textarea
+                                value={expert.employmentHistory}
+                                onChange={(event) =>
+                                  updateExpert(expert.id, "employmentHistory", event.target.value)
+                                }
+                              />
+                            </label>
+                            <label className="slack-edit-wide">
+                              <span>{t.availability}</span>
+                              <textarea
+                                value={expert.availability}
+                                onChange={(event) =>
+                                  updateExpert(expert.id, "availability", event.target.value)
+                                }
+                              />
+                            </label>
+                            <label>
+                              <span>{t.location}</span>
+                              <input
+                                value={expert.location}
+                                onChange={(event) =>
+                                  updateExpert(expert.id, "location", event.target.value)
+                                }
+                              />
+                            </label>
+                            <label>
+                              <span>{t.fee}</span>
+                              <input
+                                value={expert.fee}
+                                onChange={(event) =>
+                                  updateExpert(expert.id, "fee", event.target.value)
+                                }
+                              />
+                            </label>
+                          </div>
+                        </details>
+                      </div>
+                    )}
+
+                    <div className="slack-preview teams-preview">
+                      <p className="teams-headline">
+                        <strong>{expert.number} - {expert.name}</strong><br />
+                        <strong>✅ {expert.title}</strong>
+                      </p>
+                      {expert.introduction && <p>{expert.introduction}</p>}
+                      {screeningEntries.length > 0 && (
+                        <section className="teams-screening-preview">
+                          <strong>{expert.screeningLabel || "Screening Questions:"}</strong>
+                          {screeningEntries.map((entry, index) => (
+                            <div
+                              className={`teams-vq-item ${entry.kind}`}
+                              key={`${expert.id}-teams-screening-${index}`}
+                            >
+                              {entry.kind !== "text" && (
+                                <b>
+                                  {entry.kind === "question" ? "❓" : "✅"} {entry.label}
+                                </b>
+                              )}
+                              <p>{entry.content}</p>
+                            </div>
+                          ))}
+                        </section>
+                      )}
+                      {history.length > 0 && (
+                        <section className="teams-list-section">
+                          <strong>EMPLOYMENT HISTORY</strong>
+                          <ul>
+                            {history.map(({ date, detail }, index) => (
+                              <li key={`${expert.id}-teams-history-${index}`}>
+                                {[date, detail].filter(Boolean).join(" | ")}
+                              </li>
+                            ))}
+                          </ul>
+                        </section>
+                      )}
+                      {availability.slots.length > 0 && (
+                        <section className="teams-list-section teams-availability">
+                          <strong>{availability.heading.toUpperCase()}</strong>
+                          <ul>
+                            {availability.slots.map((slot, index) => (
+                              <li key={`${expert.id}-teams-slot-${index}`}>🔴 {slot}</li>
+                            ))}
+                          </ul>
+                        </section>
+                      )}
+                      {expert.location && <p>This specialist is based in {expert.location}.</p>}
+                      {expert.fee && <p><strong>{expert.fee}</strong></p>}
                     </div>
-                  </div>
-                </details>
-              ))}
+                  </article>
+                );
+              })}
             </div>
           )}
         </section>
 
-        <section className="card jai-export-card">
-          <div className="section-heading">
-            <div>
-              <h2>{t.exportTitle}</h2>
-              <p>{t.exportHelp}</p>
-              <p className="jai-copy-help">{t.copyHelp}</p>
-            </div>
-          </div>
-          <div className="jai-export-row">
-            <label>
-              <span>{t.fileName}</span>
-              <input
-                value={fileName}
-                onChange={(event) => setFileName(event.target.value)}
-              />
-            </label>
-            <div className="jai-export-actions">
-              <button
-                className="button button-primary"
-                type="button"
-                disabled={!experts.length}
-                onClick={copyForExcel}
-              >
-                {copiedForExcel ? t.copiedExcel : t.copyExcel}
-              </button>
-              <button
-                className="button button-secondary"
-                type="button"
-                disabled={exporting || !experts.length}
-                onClick={exportClientExcel}
-              >
-                {exporting ? t.exporting : t.export}
-              </button>
-            </div>
-          </div>
-        </section>
-
-        {notice && (
-          <div className={`message jai-message ${noticeType}`} role="status">
-            {notice}
-          </div>
-        )}
-
-        <footer>Taya Tool · Jai case</footer>
-      </div>
-    </main>
-  );
-}
-
-function JaiAccessGate({
-  theme,
-  language,
-  onToggleTheme,
-  onLanguageChange,
-  onSelectTool,
-  onUnlock,
-}: {
-  theme: "light" | "dark";
-  language: NaviLanguage;
-  onToggleTheme: () => void;
-  onLanguageChange: (language: NaviLanguage) => void;
-  onSelectTool: (tool: ToolView) => void;
-  onUnlock: () => void;
-}) {
-  const t = JAI_ACCESS_TEXT[language];
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
-  const [checking, setChecking] = useState(false);
-
-  async function unlock(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setChecking(true);
-    setError("");
-    try {
-      if (jaiAccessHash(password) !== JAI_ACCESS_HASH) {
-        setError(t.error);
-        return;
-      }
-      window.sessionStorage.setItem(JAI_ACCESS_SESSION_KEY, "granted");
-      onUnlock();
-    } catch (unlockError) {
-      console.error(unlockError);
-      setError(t.error);
-    } finally {
-      setChecking(false);
-    }
-  }
-
-  return (
-    <main className="app-shell jai-shell">
-      <div className="container">
-        <header className="topbar">
-          <div>
-            <div className="eyebrow">TAYA TOOL</div>
-            <h1>Jai case</h1>
-            <p className="subtitle">Client Expert Tracker</p>
-          </div>
-          <div className="controls">
-            <label className="sr-only" htmlFor="jai-access-language">
-              Language
-            </label>
-            <select
-              id="jai-access-language"
-              value={language}
-              onChange={(event) =>
-                onLanguageChange(event.target.value as NaviLanguage)
-              }
-            >
-              <option value="en">English</option>
-              <option value="ja">日本語</option>
-              <option value="zh_cn">中文（简体）</option>
-              <option value="zh_tw">中文（繁體）</option>
-              <option value="mn">Монгол</option>
-            </select>
-            <button
-              className="theme-toggle"
-              type="button"
-              onClick={onToggleTheme}
-              aria-label="Toggle theme"
-            >
-              {theme === "light" ? "🌙" : "☀️"}
-            </button>
-          </div>
-        </header>
-
-        <ToolSwitcher active="jai" onSelect={onSelectTool} />
-
-        <section className="card jai-access-card">
-          <div className="jai-access-icon" aria-hidden="true">
-            JC
-          </div>
-          <div className="eyebrow">{t.eyebrow}</div>
-          <h2>{t.title}</h2>
-          <p>{t.help}</p>
-          <form className="jai-access-form" onSubmit={unlock}>
-            <label htmlFor="jai-access-password">{t.label}</label>
-            <input
-              id="jai-access-password"
-              type="password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              placeholder={t.placeholder}
-              autoComplete="current-password"
-              autoFocus
-            />
-            {error && (
-              <p className="jai-access-error" role="alert">
-                {error}
-              </p>
-            )}
-            <button
-              className="button button-primary"
-              type="submit"
-              disabled={checking || !password}
-            >
-              {checking ? t.checking : t.unlock}
-            </button>
-          </form>
-        </section>
-
-        <div className="privacy-note jai-privacy-note jai-access-note">
-          <span aria-hidden="true">🔒</span>
-          {t.privacy}
-        </div>
-
-        <footer>Taya Tool · Jai case</footer>
+        <footer>Taya Tool · Teams Formatter</footer>
       </div>
     </main>
   );
 }
 
 export default function Home() {
-  const [activeTool, setActiveTool] = useState<ToolView>("excel");
+  const [activeTool, setActiveTool] = useState<ToolView>("excel-pro");
   const [language, setLanguage] = useState<NaviLanguage>("en");
   const [theme, setTheme] = useState<"light" | "dark">("light");
-  const [jaiUnlocked, setJaiUnlocked] = useState(false);
   const [workflowMode, setWorkflowMode] = useState<WorkflowMode>("create");
   const [raw, setRaw] = useState("");
   const [records, setRecords] = useState<ExpertRecord[]>([]);
@@ -7724,14 +6428,11 @@ export default function Home() {
   const [importedWorkbook, setImportedWorkbook] =
     useState<ImportedWorkbookSummary | null>(null);
   const [readingExcel, setReadingExcel] = useState(false);
-  const [fileName, setFileName] = useState("Expert_List.xlsx");
+  const [fileName, setFileName] = useState("Expert_List_Pro.xlsx");
   const [sheetMode, setSheetMode] = useState<SheetMode>("custom");
   const [singleSheetName, setSingleSheetName] = useState("Expert List");
   const [customSheets, setCustomSheets] = useState(["Expert List"]);
-  const [newSheetName, setNewSheetName] = useState("");
-  const [draggedExpertId, setDraggedExpertId] = useState("");
-  const [draggedFromSheet, setDraggedFromSheet] = useState("");
-  const [dragOverSheet, setDragOverSheet] = useState("");
+  const [confirmedSheets, setConfirmedSheets] = useState<string[]>([]);
   const [message, setMessage] = useState("");
   const [messageType, setMessageType] = useState<"success" | "error" | "">("");
   const [exporting, setExporting] = useState(false);
@@ -7746,12 +6447,6 @@ export default function Home() {
         ? "zh"
         : "en";
   const t = translations[expertLanguage];
-
-  useEffect(() => {
-    setJaiUnlocked(
-      window.sessionStorage.getItem(JAI_ACCESS_SESSION_KEY) === "granted",
-    );
-  }, []);
 
   useEffect(() => {
     const savedLanguage = window.localStorage.getItem(GLOBAL_LANGUAGE_KEY);
@@ -7817,10 +6512,15 @@ export default function Home() {
     setSheetMode("custom");
     setSingleSheetName("Expert List");
     setCustomSheets(["Expert List"]);
+    setConfirmedSheets([]);
     setIncludeExpertSummary(false);
     setIncludeUpdateSummary(false);
     setUpdateSummaryLanguage("ja");
-    setFileName(nextMode === "update" ? "Expert_List_updated.xlsx" : "Expert_List.xlsx");
+    setFileName(
+      nextMode === "update"
+        ? "Expert_List_Pro_updated.xlsx"
+        : "Expert_List_Pro.xlsx",
+    );
     setMessage("");
     setMessageType("");
   }
@@ -7843,6 +6543,7 @@ export default function Home() {
         metaSheet && excelCellText(metaSheet.getCell("A1").value) === TAYA_META_MARKER;
       const metadataIds = new Map<string, string>();
       const metadataTitles = new Map<string, string>();
+      const metadataAngles = new Map<string, string>();
       if (metaMarked && metaSheet) {
         for (let rowNumber = 3; rowNumber <= metaSheet.actualRowCount; rowNumber += 1) {
           const row = metaSheet.getRow(rowNumber);
@@ -7856,6 +6557,8 @@ export default function Home() {
               metadataKey,
               excelCellText(row.getCell(7).value),
             );
+            const angleName = excelCellText(row.getCell(8).value);
+            if (angleName) metadataAngles.set(sheetName, angleName);
           }
         }
       }
@@ -7872,7 +6575,9 @@ export default function Home() {
         );
         if (!supported) return;
 
-        supportedSheetNames.push(sheet.name);
+        const metadataSheetName = excelCellText(sheet.name);
+        const angleName = metadataAngles.get(metadataSheetName) || sheet.name;
+        supportedSheetNames.push(angleName);
         for (let rowNumber = 3; rowNumber <= sheet.actualRowCount; rowNumber += 1) {
           const values = EXCEL_HEADERS.map((_, index) =>
             excelCellText(sheet.getCell(rowNumber, index + 3).value),
@@ -7882,7 +6587,7 @@ export default function Home() {
             number: values[0],
             name: values[1],
             company: values[2],
-            title: metadataTitles.get(`${sheet.name}::${rowNumber}`) ?? "",
+            title: metadataTitles.get(`${metadataSheetName}::${rowNumber}`) ?? "",
             relevantExperience: removeAvailabilityPlaceholder(values[3]),
             employmentHistory: removeAvailabilityPlaceholder(values[4]),
             introduction: removeAvailabilityPlaceholder(values[5]),
@@ -7890,13 +6595,14 @@ export default function Home() {
             fee: values[7],
             availability: removeAvailabilityPlaceholder(values[8]),
           };
+          const metadataKey = `${metadataSheetName}::${rowNumber}`;
           importedRecords.push({
             id: `import-${sheet.name}-${rowNumber}-${Date.now()}`,
             stableId:
-              metadataIds.get(`${sheet.name}::${rowNumber}`) ?? createStableId(),
+              metadataIds.get(metadataKey) ?? createStableId(),
             ...recordBase,
-            sheetName: sheet.name,
-            sheetNames: [sheet.name],
+            sheetName: angleName,
+            sheetNames: [angleName],
             warnings: calculateWarnings(recordBase),
           });
         }
@@ -7912,8 +6618,12 @@ export default function Home() {
       const consolidatedRecords = consolidateImportedRecords(importedRecords);
       setExistingRecords(consolidatedRecords);
       setRecords(consolidatedRecords);
-      setImportedWorkbook({ fileName: file.name, sheetNames: supportedSheetNames });
+      setImportedWorkbook({
+        fileName: file.name,
+        sheetNames: supportedSheetNames,
+      });
       setCustomSheets(supportedSheetNames);
+      setConfirmedSheets([]);
       setSheetMode("custom");
       setComparisonItems([]);
       setRetainedCount(consolidatedRecords.length);
@@ -7938,8 +6648,29 @@ export default function Home() {
     }
   }
 
+  function pasteProProfiles(event: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const html = event.clipboardData.getData("text/html");
+    if (!html) return;
+    const plain = event.clipboardData.getData("text/plain");
+    const document = new DOMParser().parseFromString(html, "text/html");
+    const recovered = chooseProfileClipboardText(plain, clipboardNodeToText(document.body));
+    if (recovered === plain) return;
+    event.preventDefault();
+    const input = event.currentTarget;
+    const start = input.selectionStart;
+    const end = input.selectionEnd;
+    setRaw((current) => current.slice(0, start) + recovered + current.slice(end));
+    window.setTimeout(() => input.setSelectionRange(start + recovered.length, start + recovered.length), 0);
+  }
+
   function runParser() {
-    const parsed = parseExperts(raw);
+    const groups = splitGroupedExpertInput(raw);
+    let blockIndex = 0;
+    const groupedRecords = groups.flatMap((group) => group.blocks.flatMap((block) => {
+      const record = parseExpert(block, blockIndex++, { defaultFeeCredits: 1 });
+      return record ? [{ ...record, sheetName: group.name, sheetNames: [group.name] }] : [];
+    }));
+    const parsed = consolidateImportedRecords(groupedRecords);
     if (!parsed.length) {
       setMessage(t.parseError);
       setMessageType("error");
@@ -7957,14 +6688,25 @@ export default function Home() {
         existingRecords,
         customSheets[0] || "Expert List",
       );
-      setRecords(comparison.mergedRecords);
+      const merged = comparison.mergedRecords.map((record) => {
+        if (!groups.some((group) => group.label !== "Expert List")) return record;
+        const match = comparison.comparisons.find((item) => item.existingId === record.id || item.latest.id === record.id);
+        const incoming = match && parsed.find((item) => item.id === match.latest.id);
+        return incoming ? { ...record, sheetName: incoming.sheetName, sheetNames: getRecordSheetNames(incoming) } : record;
+      });
+      setRecords(merged);
+      const populatedNames = new Set(merged.flatMap(getRecordSheetNames));
+      setCustomSheets([...new Set([...parsed.flatMap(getRecordSheetNames).filter((name) => populatedNames.has(name)), ...customSheets.filter((name) => populatedNames.has(name)), ...populatedNames])]);
+      setConfirmedSheets([]);
       setComparisonItems(comparison.comparisons);
       setRetainedCount(comparison.retainedCount);
       setSheetMode("custom");
       setMessage(t.updateParsed);
     } else {
       setRecords(parsed);
-      setCustomSheets(["Expert List"]);
+      setCustomSheets([...new Set(parsed.flatMap(getRecordSheetNames))]);
+      setConfirmedSheets([]);
+      setSheetMode("custom");
       setComparisonItems([]);
       setRetainedCount(0);
       setMessage(
@@ -7972,6 +6714,10 @@ export default function Home() {
           ? `${parsed.length} ${t.parsed}`
           : `${parsed.length}${t.parsed}`,
       );
+      if (groups[0]?.untitled && groups.length > 1) {
+        const note = expertLanguage === "zh" ? "开头没有分组标题，第一组暂用 Expert List，请修改并确认名称。" : expertLanguage === "ja" ? "先頭に見出しがないため、最初のグループはExpert Listです。名前を変更して確認してください。" : "The first group has no heading and uses Expert List. Edit and confirm its name.";
+        setMessage(`${parsed.length} ${t.parsed} ${note}`);
+      }
     }
     setMessageType("success");
     window.setTimeout(
@@ -7990,7 +6736,8 @@ export default function Home() {
     setSheetMode("custom");
     setSingleSheetName("Expert List");
     setCustomSheets(["Expert List"]);
-    setNewSheetName("");
+    setConfirmedSheets([]);
+    setIncludeExpertSummary(false);
     setIncludeUpdateSummary(false);
     setUpdateSummaryLanguage("ja");
     setMessage("");
@@ -8065,42 +6812,6 @@ export default function Home() {
     );
   }
 
-  function addCustomSheet() {
-    const used = new Set(customSheets.map((name) => name.toLowerCase()));
-    const candidate = uniqueSheetName(
-      newSheetName.trim() || (expertLanguage === "ja" ? "新しいSheet" : expertLanguage === "zh" ? "新Sheet" : "New Sheet"),
-      used,
-    );
-    setCustomSheets((current) => [...current, candidate]);
-    setNewSheetName("");
-  }
-
-  function renameCustomSheet(currentName: string, requestedName: string) {
-    const used = new Set(
-      customSheets
-        .filter((name) => name !== currentName)
-        .map((name) => name.toLowerCase()),
-    );
-    const nextName = uniqueSheetName(requestedName || currentName, used);
-    if (nextName === currentName) return;
-    setCustomSheets((current) =>
-      current.map((name) => (name === currentName ? nextName : name)),
-    );
-    setRecords((current) =>
-      current.map((record) => {
-        const sheetNames = getRecordSheetNames(record).map((name) =>
-          name === currentName ? nextName : name,
-        );
-        return {
-          ...record,
-          sheetName:
-            record.sheetName === currentName ? nextName : record.sheetName,
-          sheetNames: [...new Set(sheetNames)],
-        };
-      }),
-    );
-  }
-
   function deleteCustomSheet(sheetName: string) {
     const hasExperts = records.some((record) =>
       getRecordSheetNames(record).includes(sheetName),
@@ -8109,57 +6820,44 @@ export default function Home() {
     setCustomSheets((current) => current.filter((name) => name !== sheetName));
   }
 
-  function copyExpertToSheet(expertId: string, sheetName: string) {
-    setRecords((current) =>
-      current.map((record) => {
-        if (record.id !== expertId) return record;
-        const sheetNames = [
-          ...new Set([...getRecordSheetNames(record), sheetName]),
-        ];
-        return { ...record, sheetName: sheetNames[0], sheetNames };
-      }),
-    );
-    setDraggedExpertId("");
-    setDraggedFromSheet("");
-    setDragOverSheet("");
+  function invalidateSheetName(name: string) {
+    setConfirmedSheets((current) => current.filter((item) => item !== name));
   }
 
-  function moveExpertToSheet(
-    expertId: string,
-    sourceSheet: string,
-    destinationSheet: string,
-  ) {
-    if (!sourceSheet || sourceSheet === destinationSheet) {
-      setDraggedExpertId("");
-      setDraggedFromSheet("");
-      setDragOverSheet("");
-      return;
-    }
-    setRecords((current) =>
-      current.map((record) => {
-        if (record.id !== expertId) return record;
-        const withoutSource = getRecordSheetNames(record).filter(
-          (name) => name !== sourceSheet,
-        );
-        const sheetNames = [...new Set([...withoutSource, destinationSheet])];
-        return { ...record, sheetName: sheetNames[0], sheetNames };
-      }),
-    );
-    setDraggedExpertId("");
-    setDraggedFromSheet("");
-    setDragOverSheet("");
+  function renameProSheet(name: string, requested: string, confirm: boolean) {
+    if (!requested.trim()) return;
+    const used = new Set([...RESERVED_SHEET_NAMES, ...customSheets.filter((item) => item !== name)].map((item) => item.toLowerCase()));
+    const next = allocateAngleName(requested, used);
+    setCustomSheets((current) => current.map((item) => item === name ? next : item));
+    setRecords((current) => current.map((record) => {
+      const names = getRecordSheetNames(record).map((item) => item === name ? next : item);
+      return { ...record, sheetName: names[0], sheetNames: names };
+    }));
+    setConfirmedSheets((current) => [...current.filter((item) => item !== name && item !== next), ...(confirm ? [next] : [])]);
   }
 
-  function removeExpertFromSheet(expertId: string, sheetName: string) {
-    setRecords((current) =>
-      current.map((record) => {
-        if (record.id !== expertId) return record;
-        const currentSheets = getRecordSheetNames(record);
-        if (currentSheets.length <= 1) return record;
-        const sheetNames = currentSheets.filter((name) => name !== sheetName);
-        return { ...record, sheetName: sheetNames[0], sheetNames };
-      }),
-    );
+  function addProSheet(requested: string) {
+    const next = allocateAngleName(requested, new Set([...RESERVED_SHEET_NAMES, ...customSheets].map((item) => item.toLowerCase())));
+    setCustomSheets((current) => [...current, next]);
+  }
+
+  function applyProSelection(name: string, selected: string[], mode: "move" | "copy") {
+    const next = applySheetSelection(records, name, selected, mode);
+    setRecords(next);
+    setCustomSheets((current) => [...new Set([...current, ...next.flatMap(getRecordSheetNames)])]);
+  }
+
+  function changeProLayout(layout: "single" | "perExpert") {
+    const used = new Set(RESERVED_SHEET_NAMES.map((name) => name.toLowerCase()));
+    const sharedName = allocateAngleName(singleSheetName, used);
+    const next = records.map((record, index) => {
+      const name = layout === "single" ? sharedName : allocateAngleName(`${record.number || `#${index + 1}`} ${record.name || "Expert"}`, used);
+      return { ...record, sheetName: name, sheetNames: [name] };
+    });
+    setRecords(next);
+    setCustomSheets([...new Set(next.map((record) => record.sheetName))]);
+    setSheetMode("custom");
+    setConfirmedSheets([]);
   }
 
   async function exportExcel() {
@@ -8169,6 +6867,11 @@ export default function Home() {
       return;
     }
 
+    if (!sheetsAreConfirmed(customSheets, confirmedSheets)) {
+      setMessage(expertLanguage === "zh" ? "请先确认所有 Sheet 名称。" : expertLanguage === "ja" ? "すべてのSheet名を確認してください。" : "Confirm every sheet name before exporting.");
+      setMessageType("error");
+      return;
+    }
     setExporting(true);
     setMessage("");
     try {
@@ -8189,6 +6892,7 @@ export default function Home() {
       const usedSheetNames = new Set<string>();
       const metaRows: string[][] = [];
       const resolvedSheetNames = new Map<string, string[]>();
+      const expertLinkTargets = new Map<string, string>();
 
       let expertSummarySheet: ReturnType<typeof workbook.addWorksheet> | null =
         null;
@@ -8489,7 +7193,7 @@ export default function Home() {
 
       sheet.mergeCells("C1:K1");
       const titleCell = sheet.getCell("C1");
-      titleCell.value = `${sheetName}  |  ${new Date().toLocaleDateString("ja-JP")}`;
+      titleCell.value = `${group.name}  |  ${new Date().toLocaleDateString("ja-JP")}`;
       titleCell.font = {
         name: "Yu Gothic",
         size: 14,
@@ -8497,8 +7201,8 @@ export default function Home() {
         color: { argb: "FFF1F5F9" },
       };
       titleCell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF0B1E2D" } };
-      titleCell.alignment = { vertical: "middle", horizontal: "left" };
-      sheet.getRow(1).height = 30;
+      titleCell.alignment = { vertical: "middle", horizontal: "left", wrapText: true };
+      sheet.getRow(1).height = Math.min(120, Math.max(30, 12 + Math.ceil(group.name.length / 90) * 18));
 
       EXCEL_HEADERS.forEach((header, index) => {
         const cell = sheet.getCell(2, index + 3);
@@ -8514,9 +7218,13 @@ export default function Home() {
 
       group.records.forEach((record, index) => {
         resolvedSheetNames.set(record.id, [
-          ...new Set([...(resolvedSheetNames.get(record.id) ?? []), sheetName]),
+          ...new Set([...(resolvedSheetNames.get(record.id) ?? []), group.name]),
         ]);
         const rowNumber = index + 3;
+        if (!expertLinkTargets.has(record.id)) {
+          const escapedSheetName = sheetName.replace(/'/g, "''");
+          expertLinkTargets.set(record.id, `#'${escapedSheetName}'!D${rowNumber}`);
+        }
         const values = [
           record.number,
           record.name,
@@ -8551,6 +7259,7 @@ export default function Home() {
           sheetName,
           String(rowNumber),
           record.title,
+          group.name,
         ]);
       });
 
@@ -8617,16 +7326,8 @@ export default function Home() {
 
       const metaSheet = workbook.addWorksheet(TAYA_META_SHEET);
       metaSheet.state = "veryHidden";
-      metaSheet.addRow([TAYA_META_MARKER, "1.4"]);
-      metaSheet.addRow([
-        "Stable ID",
-        "Number",
-        "Name",
-        "Company",
-        "Sheet",
-        "Row",
-        "Title",
-      ]);
+      metaSheet.addRow([TAYA_META_MARKER, "1.5"]);
+      metaSheet.addRow(["Stable ID", "Number", "Name", "Company", "Sheet", "Row", "Title", "Angle"]);
       metaRows.forEach((row) => metaSheet.addRow(row));
 
       const buffer = await workbook.xlsx.writeBuffer();
@@ -8655,16 +7356,19 @@ export default function Home() {
   if (activeTool === "navi") {
     return (
       <>
-        <TayaNaviPanel
+        <NaviPanel
           theme={theme}
           language={language}
           onToggleTheme={changeTheme}
           onLanguageChange={changeLanguage}
-          onSelectTool={setActiveTool}
+          navigation={<ToolSwitcher active="navi" onSelect={setActiveTool} />}
         />
-        <BreakGame language={language} />
       </>
     );
+  }
+
+  if (activeTool === "email") {
+    return <EmailTemplatePanel theme={theme} language={language} onToggleTheme={changeTheme} onLanguageChange={changeLanguage} navigation={<ToolSwitcher active="email" onSelect={setActiveTool} />} />;
   }
 
   if (activeTool === "slack") {
@@ -8677,37 +7381,20 @@ export default function Home() {
           onLanguageChange={changeLanguage}
           onSelectTool={setActiveTool}
         />
-        <BreakGame language={language} />
       </>
     );
   }
 
-  if (activeTool === "jai") {
-    if (!jaiUnlocked) {
-      return (
-        <>
-          <JaiAccessGate
-            theme={theme}
-            language={language}
-            onToggleTheme={changeTheme}
-            onLanguageChange={changeLanguage}
-            onSelectTool={setActiveTool}
-            onUnlock={() => setJaiUnlocked(true)}
-          />
-          <BreakGame language={language} />
-        </>
-      );
-    }
+  if (activeTool === "teams") {
     return (
       <>
-        <JaiCasePanel
+        <TeamsFormatterPanel
           theme={theme}
           language={language}
           onToggleTheme={changeTheme}
           onLanguageChange={changeLanguage}
           onSelectTool={setActiveTool}
         />
-        <BreakGame language={language} />
       </>
     );
   }
@@ -8736,9 +7423,9 @@ export default function Home() {
           <div>
             <div className="eyebrow">TAYA TOOL</div>
             <h1>
-              {t.title} <span>{t.version}</span>
+              Excel Pro <span>{t.version}</span>
             </h1>
-            <p className="subtitle">{t.subtitle}</p>
+            <p className="subtitle">{expertLanguage === "zh" ? "创建和更新专家 Excel 名单，自动分 Sheet、确认名称、移动或复制专家。" : expertLanguage === "ja" ? "エキスパートのExcel作成・更新、自動Sheet分け、名前確認、移動／コピー。" : "Create and update expert lists with automatic sheets, confirmed names and expert move/copy."}</p>
           </div>
           <div className="controls">
             <label className="sr-only" htmlFor="language">
@@ -8763,7 +7450,7 @@ export default function Home() {
           </div>
         </header>
 
-        <ToolSwitcher active="excel" onSelect={setActiveTool} />
+        <ToolSwitcher active={activeTool} onSelect={setActiveTool} />
 
         <div className="privacy-note">
           <span aria-hidden="true">🔒</span>
@@ -8798,6 +7485,11 @@ export default function Home() {
             <div>
               <h2>{workflowMode === "update" ? t.latestInfoTitle : t.inputTitle}</h2>
               <p>{workflowMode === "update" ? t.latestInfoHelp : t.inputHelp}</p>
+              <p>{expertLanguage === "zh"
+                ? "Previous Comments、Comments、Past Experience 会归入 Screening。未显示加价标记时按 1 credit；1.5x 等倍率按对应 credits 记录，明确标出的货币金额保留原值。"
+                : expertLanguage === "ja"
+                  ? "Previous Comments・Comments・Past ExperienceはScreening欄にまとめます。追加倍率の表示がなければ1 credit、1.5x等は対応するcreditsとして記録し、通貨で明示された金額は保持します。"
+                  : "Previous Comments, Comments and Past Experience go in Screening. No premium marker means 1 credit; 1.5x and other multipliers are recorded as credits. Explicit currency amounts are kept as provided."}</p>
             </div>
           </div>
 
@@ -8835,6 +7527,7 @@ export default function Home() {
             className="raw-input"
             value={raw}
             onChange={(event) => setRaw(event.target.value)}
+            onPaste={pasteProProfiles}
             placeholder={t.rawPlaceholder}
             spellCheck={false}
           />
@@ -8972,7 +7665,6 @@ export default function Home() {
                 <details
                   className="expert-panel"
                   key={record.id}
-                  open={records.length <= 3 || index === 0}
                 >
                   <summary>
                     <span className="expert-index">{record.number || `#${index + 1}`}</span>
@@ -9035,171 +7727,12 @@ export default function Home() {
             </div>
           )}
 
-          {records.length > 0 && sheetMode === "custom" && (
-            <section className="sheet-organizer-inline" aria-labelledby="sheet-organizer-title">
-              <div className="sheet-inline-header">
-                <div>
-                  <span className="eyebrow">TAYA TOOL</span>
-                  <h3 id="sheet-organizer-title">{t.organizerTitle}</h3>
-                  <p>{t.organizerHelp}</p>
-                </div>
-                <div className="sheet-add-row">
-                  <input
-                    value={newSheetName}
-                    onChange={(event) => setNewSheetName(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") addCustomSheet();
-                    }}
-                    placeholder={t.newSheetPlaceholder}
-                  />
-                  <button className="button button-secondary" type="button" onClick={addCustomSheet}>
-                    ＋ {t.addSheet}
-                  </button>
-                </div>
-              </div>
-
-              <div className="sheet-board">
-                {customSheets.map((sheetName) => {
-                  const sheetExperts = records.filter((record) =>
-                    getRecordSheetNames(record).includes(sheetName),
-                  );
-                  const availableExperts = records.filter(
-                    (record) => !getRecordSheetNames(record).includes(sheetName),
-                  );
-                  return (
-                    <div
-                      className={`sheet-column ${dragOverSheet === sheetName ? "is-over" : ""}`}
-                      key={sheetName}
-                      onDragOver={(event) => {
-                        event.preventDefault();
-                        setDragOverSheet(sheetName);
-                      }}
-                      onDragLeave={(event) => {
-                        if (!event.currentTarget.contains(event.relatedTarget as Node)) {
-                          setDragOverSheet("");
-                        }
-                      }}
-                      onDrop={(event) => {
-                        event.preventDefault();
-                        if (draggedExpertId) {
-                          moveExpertToSheet(
-                            draggedExpertId,
-                            draggedFromSheet,
-                            sheetName,
-                          );
-                        }
-                      }}
-                    >
-                      <div className="sheet-column-header">
-                        <input
-                          defaultValue={sheetName}
-                          aria-label={t.singleSheetName}
-                          onBlur={(event) => renameCustomSheet(sheetName, event.target.value)}
-                        />
-                        <span>{sheetExperts.length}</span>
-                      </div>
-
-                      <label className="sheet-copy-control">
-                        <span>{t.copyExpert}</span>
-                        <select
-                          value=""
-                          disabled={!availableExperts.length}
-                          onChange={(event) => {
-                            if (event.target.value) copyExpertToSheet(event.target.value, sheetName);
-                          }}
-                        >
-                          <option value="">{t.selectExpert}</option>
-                          {availableExperts.map((record) => (
-                            <option key={record.id} value={record.id}>
-                              {record.number} · {record.name}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-
-                      <div className="sheet-drop-zone">
-                        {sheetExperts.length ? (
-                          sheetExperts.map((record) => {
-                            const recordSheets = getRecordSheetNames(record);
-                            const copyTargets = customSheets.filter(
-                              (name) => !recordSheets.includes(name),
-                            );
-                            return (
-                              <article
-                                className={`drag-expert ${draggedExpertId === record.id ? "is-dragging" : ""}`}
-                                draggable
-                                key={record.id}
-                                onDragStart={() => {
-                                  setDraggedExpertId(record.id);
-                                  setDraggedFromSheet(sheetName);
-                                }}
-                                onDragEnd={() => {
-                                  setDraggedExpertId("");
-                                  setDraggedFromSheet("");
-                                  setDragOverSheet("");
-                                }}
-                              >
-                                <span className="drag-handle" aria-hidden="true">⠿</span>
-                                <div className="drag-expert-summary">
-                                  <strong>{record.name || "Unnamed expert"}</strong>
-                                  <small>{record.number} · {record.company}</small>
-                                </div>
-                                <div className="drag-expert-actions">
-                                  <em>{t.dragHint}</em>
-                                  <select
-                                    className="copy-expert-action"
-                                    value=""
-                                    disabled={!copyTargets.length}
-                                    aria-label={`${t.copyToSheet}: ${record.name}`}
-                                    title={t.copyToSheet}
-                                    onChange={(event) => {
-                                      if (event.target.value) {
-                                        copyExpertToSheet(record.id, event.target.value);
-                                      }
-                                    }}
-                                  >
-                                    <option value="">{t.copyAction}</option>
-                                    {copyTargets.map((targetSheet) => (
-                                      <option key={targetSheet} value={targetSheet}>
-                                        {targetSheet}
-                                      </option>
-                                    ))}
-                                  </select>
-                                  {recordSheets.length > 1 && (
-                                    <button
-                                      className="remove-sheet-expert"
-                                      type="button"
-                                      title={t.removeFromSheet}
-                                      aria-label={`${t.removeFromSheet}: ${record.name}`}
-                                      onClick={() => removeExpertFromSheet(record.id, sheetName)}
-                                    >
-                                      ×
-                                    </button>
-                                  )}
-                                </div>
-                              </article>
-                            );
-                          })
-                        ) : (
-                          <div className="sheet-empty">{t.emptySheet}</div>
-                        )}
-                      </div>
-
-                      {customSheets.length > 1 && !sheetExperts.length && (
-                        <button
-                          className="delete-sheet"
-                          type="button"
-                          onClick={() => deleteCustomSheet(sheetName)}
-                        >
-                          {t.deleteSheet}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          )}
+          {records.length > 0 && <ProSheetOrganizer
+            records={records} names={customSheets} confirmed={confirmedSheets} language={expertLanguage}
+            onRename={renameProSheet} onInvalidate={invalidateSheetName} onAdd={addProSheet}
+            onDelete={(name) => { deleteCustomSheet(name); invalidateSheetName(name); }}
+            onSelection={applyProSelection} onLayout={changeProLayout}
+          />}
         </section>
 
         <section className="card export-card">
@@ -9222,36 +7755,41 @@ export default function Home() {
                 }
               />
               <span>
-                <strong>{t.generateExpertSummary}</strong>
-                <small>{t.expertSummaryHelp}</small>
+                <strong>
+{t.generateExpertSummary}
+                </strong>
+                <small>
+                  {t.expertSummaryHelp}
+                </small>
               </span>
             </label>
 
-            <div className="expert-summary-example">
-              <span>{t.expertSummaryExample}</span>
-              <div className="expert-summary-example-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>番号</th>
-                      <th>Expert Name</th>
-                      <th>Company</th>
-                      <th>Current Title</th>
-                      <th>Sheet</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <td>#1.1</td>
-                      <td>Sample Expert</td>
-                      <td>Example Company</td>
-                      <td>Current Director of Operations</td>
-                      <td>Expert List</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
+                <div className="expert-summary-example">
+                  <span>{t.expertSummaryExample}</span>
+                  <div className="expert-summary-example-scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>番号</th>
+                          <th>Expert Name</th>
+                          <th>Company</th>
+                          <th>Current Title</th>
+                          <th>Sheet</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td>#1.1</td>
+                          <td>Sample Expert</td>
+                          <td>Example Company</td>
+                          <td>Current Director of Operations</td>
+                          <td>Expert List</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
           </div>
           {workflowMode === "update" && comparisonItems.length > 0 && (
             <div
@@ -9317,17 +7855,17 @@ export default function Home() {
               className="button button-primary export-button"
               type="button"
               onClick={exportExcel}
-              disabled={exporting || !records.length}
+              disabled={exporting || !records.length || !sheetsAreConfirmed(customSheets, confirmedSheets)}
             >
               {exporting ? t.exporting : t.export}
             </button>
           </div>
         </section>
 
-        <footer>Taya Tool · LinkedIn search & Expert Excel</footer>
+        <footer>
+          Taya Tool · Excel Pro
+        </footer>
       </div>
-
-      <BreakGame language={language} />
 
     </main>
   );

@@ -1,11 +1,19 @@
 # Taya Tool
 
-Taya Tool combines two browser-based work utilities in one site:
+Taya Tool brings five browser-based work utilities together:
 
-- **Expert Excel** parses expert profiles, creates multi-sheet Excel lists, and compares updates against a previously generated Taya Tool workbook.
-- **LinkedIn Search (Taya Navi)** creates LinkedIn Sales Navigator search URLs from company filters and AND/OR keyword groups, with local search history.
+- **Excel Pro** parses expert profiles, groups sheets by angle, requires sheet-name confirmation, and supports expert moves, explicit copies, and workbook updates.
+- **Slack Formatter** prepares expert profiles and availability, with compact date/time rows in inline code.
+- **Teams Formatter** prepares expert profiles for desktop and mobile messages.
+- **Email Template** creates editable introductions or availability lists with rich formatting for email.
+- **Taya Navi** builds LinkedIn searches from company names and keywords, with local search history.
 
-All profile and search data is processed in the browser.
+All expert and search data is processed in the browser. The official site opens directly to Excel Pro.
+
+## GitHub Pages release
+
+The existing GitHub Pages workflow publishes `main` to https://tayakaki0315.github.io/Taya-Tool/.
+`npm run build:pages` runs the workflow regression checks, exports the static site, and validates its content and asset paths. Production keeps the Pages base path and does not include the beta tester-password screen.
 
 ## Development notes
 
